@@ -40,8 +40,11 @@ def test_prompt_files_keep_stored_versions():
     from llm_score import PROFILE_FILE, system_prompt
     if not PROFILE_FILE.exists():
         pytest.skip("eval/profile.md is local only")
-    assert prompt_version("v2", *system_prompt("v2")) == "v2-9b6dcbaf"
-    assert prompt_version("v3", *system_prompt("v3")) == "v3-cccf4eb2"
+    # The profile changed on 2026-12-05 (new target roles), so every version got a new hash;
+    # scores stored before that keep their old names (v2-9b6dcbaf, v3-cccf4eb2).
+    assert prompt_version("v2", *system_prompt("v2")) == "v2-c8f0cb18"
+    assert prompt_version("v3", *system_prompt("v3")) == "v3-85aedbb5"
+    assert prompt_version("v6", *system_prompt("v6")) == "v6-57570a44"
 
 
 def test_posting_message_skips_empty_fields():

@@ -170,6 +170,17 @@ v5 prompt scores the newest postings every evening (`llm_score.py score-new`, ru
 by `refresh_marts.sh`). The evening review still scores them too, and for two
 weeks both scores are kept, to compare them.
 
+On 2026-12-05 I compared the two on the 17 postings where they disagreed. The
+evening review was right 11 times, v5 6 times: v5 still treated analyst roles as
+targets and was too lenient on required experience and student internships. I
+changed direction to data engineering and AI roles, so `prompts/v6.txt` makes
+analyst, BI, business analyst, operations and governance roles *no*, as well as a
+required minimum of 2 years, a student status, or most must-have tools missing.
+v6 matched my decision on 15 of the 17; the two misses were Indeed postings, where
+the e-mail snippet hides the deciding fact. These 17 postings are where the rules
+came from, so 15 of 17 is not an independent result. v6 scores the daily postings
+since then.
+
 ### Similar postings as examples (RAG)
 
 I was not that happy with the v5 result; I know the set is small, but I think the
