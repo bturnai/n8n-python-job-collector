@@ -74,7 +74,11 @@ def collector(request):
 
 def test_search_urls(collector):
     _, run, _ = collector
-    assert as_json(search_urls.main([])) == as_json(outputs(run, "Keresesi URL-ek"))
+    recorded = as_json(outputs(run, "Keresesi URL-ek"))
+    # The recorded runs predate the keywords added later; compare only the old ones.
+    old_keywords = {item["keyword"] for item in recorded}
+    current = [item for item in as_json(search_urls.main([])) if item["keyword"] in old_keywords]
+    assert current == recorded
 
 
 def test_filter_new(collector):

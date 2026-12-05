@@ -1,7 +1,7 @@
 """Node "Keresesi URL-ek": builds the profession.hu search-result URLs.
 
 One URL per keyword, location filter and result page:
-10 keywords x (3 + 2 + 3 pages) = 80 URLs.
+12 keywords x (3 + 2 + 3 pages) = 96 URLs.
 
 A search URL looks like this (32 zeros in the middle, shortened here):
     https://www.profession.hu/allasok/2,0,0,python,0,0,...,0,6
@@ -20,6 +20,11 @@ KEYWORDS = [
     "data-scientist",
     "adattudos",
     "scikit-learn",
+    # Added 2026-12-05: none of the 29 'ai-engineer' results were in the database yet.
+    # 'ai', 'genai' and 'mesterseges-intelligencia' were tried too: mostly sales,
+    # marketing and HR postings.
+    "ai-engineer",
+    "llm",
 ]
 # Multi-word keywords need a HYPHEN (data-analyst). A space (%20 or +) and most
 # accented words silently fall back to a generic list: it looks like it works,

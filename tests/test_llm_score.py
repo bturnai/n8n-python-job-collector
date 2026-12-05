@@ -45,6 +45,7 @@ def test_prompt_files_keep_stored_versions():
     assert prompt_version("v2", *system_prompt("v2")) == "v2-c8f0cb18"
     assert prompt_version("v3", *system_prompt("v3")) == "v3-85aedbb5"
     assert prompt_version("v6", *system_prompt("v6")) == "v6-57570a44"
+    assert prompt_version("v7", *system_prompt("v7")) == "v7-7e68a70e"
 
 
 def test_posting_message_skips_empty_fields():

@@ -178,8 +178,11 @@ analyst, BI, business analyst, operations and governance roles *no*, as well as 
 required minimum of 2 years, a student status, or most must-have tools missing.
 v6 matched my decision on 15 of the 17; the two misses were Indeed postings, where
 the e-mail snippet hides the deciding fact. These 17 postings are where the rules
-came from, so 15 of 17 is not an independent result. v6 scores the daily postings
-since then.
+came from, so 15 of 17 is not an independent result. The same day I made AI
+engineering roles my first choice: `prompts/v7.txt` gives such a role one point more
+than an equally fitting data engineering role, without changing the decision, and the
+collector now also searches profession.hu for `ai-engineer` and `llm` (none of the 29
+`ai-engineer` results were in the database). v7 scores the daily postings since then.
 
 ### Similar postings as examples (RAG)
 

@@ -6,7 +6,7 @@ What it does:
   score  - sends postings to Claude with the scoring prompt and stores each answer
            (decision, score, pros, cons, missing) in PostgreSQL.
   score-new - the daily run: scores the newest day's postings (marts.mart_new_postings)
-           with the plain v6 prompt and writes llm_pontok_<day>.json for the evening review.
+           with the plain v7 prompt and writes llm_pontok_<day>.json for the evening review.
 
     python scripts/llm_score.py split                                   # once
     python scripts/llm_score.py score --model claude-haiku-5-5 --limit 10
@@ -43,8 +43,9 @@ TEST_SHARE = 0.3
 
 # The prompt version used when --prompt is not given. v5 was chosen by the eval
 # (prompts/v2.txt ... v5.txt; what changed between them is in the README); v6 follows
-# the data engineering / AI direction (2026-12-05) and is the daily one since then.
-DEFAULT_PROMPT = "v6"
+# the data engineering / AI direction (2026-12-05); v7 adds one point for AI engineering
+# roles (same day) and is the daily one since then.
+DEFAULT_PROMPT = "v7"
 
 # The shape the model's answer must have (a JSON schema). The API makes the model
 # answer in exactly this shape, so the answer can always be read by code.
