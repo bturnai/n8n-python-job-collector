@@ -37,8 +37,17 @@ def texts_to_embed(conn, profiles):
     texts = []
     if profiles:
         from posting_profile import profile_text
-        rows = conn.execute("""select p.job_id, j.title, p.profile from features.posting_profiles p
-                               join raw.job_postings j on j.id = p.job_id""").fetchall()
+        rows = conn.execute("""
+                            select
+                                p.job_id,
+                                j.title,
+                                p.profile
+                            from
+                                features.posting_profiles p
+                            join
+                                raw.job_postings j 
+                            on j.id = p.job_id
+                            """).fetchall()
         for job_id, title, profile in rows:
             texts.append((job_id, PREFIX + profile_text(title, profile)))
     else:
@@ -57,7 +66,7 @@ def cmd_embed(args):
         register_vector(conn)
         rows = texts_to_embed(conn, args.profiles)
         done = dict(conn.execute("select job_id, text_sha from features.job_embeddings where model = %s",
-                                 (key,)).fetchall())
+                                (key,)).fetchall())
         todo = []
         for job_id, text in rows:
             if done.get(job_id) != text_sha(text):
@@ -125,7 +134,7 @@ def cmd_neighbors(args):
         title = dict(conn.execute("select id, title from raw.job_postings").fetchall())
         own = split.get(args.job_id)
         print(f"{args.job_id}: {title[args.job_id]}"
-              + (f"  [your label: {own['label']}, {own['split']}]" if own else "  [not labelled]"))
+            + (f"  [your label: {own['label']}, {own['split']}]" if own else "  [not labelled]"))
         for job_id, similarity in nearest(conn, args.job_id, train, args.k):
             print(f"  {similarity:.3f}  {split[job_id]['label']:<13} {title[job_id]}")
 

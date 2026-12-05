@@ -25,11 +25,11 @@ def review_item(row):
     """One posting in the old JSON shape.
 
     row: (job_id, title, company, location, work_mode, source, url, techs, description,
-          salary_info), as the query in main() returns it.
+        salary_info), as the query in main() returns it.
     Example: ("3051161", "Business Analyst", "Hiflylabs Zrt.", "Pest megye", "hybrid",
-              "profession.hu", "https://...", "", "Állás leírása ...", "")
-          -> {"id": "3051161", "title": "Business Analyst", ..., "placeLabel": "Hibrid/Home office",
-              "forras": "profession.hu", ...}
+            "profession.hu", "https://...", "", "Állás leírása ...", "")
+        -> {"id": "3051161", "title": "Business Analyst", ..., "placeLabel": "Hibrid/Home office",
+            "forras": "profession.hu", ...}
     """
     job_id, title, company, location, work_mode, source, url, techs, description, salary = row
     place = PLACE_LABELS.get(work_mode, "")
