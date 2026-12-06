@@ -1,42 +1,100 @@
-"""Embed postings with a local multilingual model and find similar ones in PostgreSQL (pgvector).
+"""Hirdetések beágyazása helyi, többnyelvű modellel, és a hasonlók keresése (pgvector).
 
-    python scripts/embed.py embed                        # embed new or changed postings
-    python scripts/embed.py embed --profiles             # embed the Claude profiles instead
-    python scripts/embed.py neighbors <job_id> --k 5     # the most similar labelled train postings
+    python scripts/embed.py embed                        # új vagy változott hirdetések
+    python scripts/embed.py embed --profiles             # a Claude-profilok beágyazása
+    python scripts/embed.py neighbors <job_id> --k 5     # a leghasonlóbb címkézett
+                                                         # tanítóhirdetések
 
-The text is the title plus the description, without the company name.
+A beágyazott szöveg a cím és a leírás, a cég neve nélkül.
 """
+
+from __future__ import annotations
+
 import argparse
 import hashlib
 import pathlib
 import sys
+from typing import TYPE_CHECKING
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from llm_score import connect, read_split  # noqa: E402
+# Run as a script, Python does not look for modules next to this file,
+# so the folder is added.
+SCRIPTS_FOLDER = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS_FOLDER))
+from llm_score import connect, read_split
+from posting_profile import profile_text
+
+# Only for the type hints: psycopg is not installed in the GitHub test run.
+if TYPE_CHECKING:
+    from psycopg import Connection
 
 MODEL = "intfloat/multilingual-e5-small"
 MAX_TOKENS = 512
 # e5 models were trained with a prefix; "query: " on both sides is the one for comparing
-# texts of the same kind (posting with posting), "passage: " is for documents searched by a question.
+# texts of the same kind (posting with posting), "passage: " is for documents searched
+# by a question.
 PREFIX = "query: "
 # The embeddings of the Claude profiles (scripts/posting_profile.py) are stored next to
 # the full-text ones, under this name in the model column.
 PROFILE_KEY = MODEL + ":profile"
 
 
-def embedding_text(title, description):
-    return f"{PREFIX}{title}\n\n{description or ''}".strip()
+def embedding_text(title: str, description: str | None) -> str:
+    """Összeállítja a beágyazandó szöveget egy hirdetésből.
+
+    Parameters
+    ----------
+    title : str
+        A hirdetés címe.
+    description : str | None
+        A hirdetés leírása. Ha None, csak a cím kerül a szövegbe.
+
+    Returns
+    -------
+    str
+        Az e5-előtag, a cím, egy üres sor és a leírás, a végéről levágott szóközökkel.
+        Például: "query: Data Engineer\\n\\nSQL, Python".
+    """
+    if description is None:
+        description = ""
+    text = f"{PREFIX}{title}\n\n{description}"
+    return text.strip()
 
 
-def text_sha(text):
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+def text_sha(text: str) -> str:
+    """Rövid ujjlenyomatot készít egy szövegből.
+
+    Parameters
+    ----------
+    text : str
+        A beágyazandó szöveg.
+
+    Returns
+    -------
+    str
+        A szöveg SHA-256 hashének első 16 hexadecimális karaktere.
+    """
+    text_bytes = text.encode("utf-8")
+    full_hash = hashlib.sha256(text_bytes).hexdigest()
+    return full_hash[:16]
 
 
-def texts_to_embed(conn, profiles):
-    """(job_id, text) for every posting: the full text, or with profiles=True the profile."""
+def texts_to_embed(conn: Connection, profiles: bool) -> list[tuple[str, str]]:
+    """Kiolvassa az adatbázisból minden hirdetés beágyazandó szövegét.
+
+    Parameters
+    ----------
+    conn : Connection
+        Nyitott kapcsolat a jobs adatbázishoz.
+    profiles : bool
+        Ha True, a Claude-profilok szövegét adja, különben a címet és a leírást.
+
+    Returns
+    -------
+    list[tuple[str, str]]
+        (job_id, szöveg) párok, hirdetésenként egy.
+    """
     texts = []
     if profiles:
-        from posting_profile import profile_text
         rows = conn.execute("""
                             select
                                 p.job_id,
@@ -45,44 +103,100 @@ def texts_to_embed(conn, profiles):
                             from
                                 features.posting_profiles p
                             join
-                                raw.job_postings j 
-                            on j.id = p.job_id
+                                raw.job_postings j
+                            on 
+                                j.id = p.job_id
                             """).fetchall()
         for job_id, title, profile in rows:
-            texts.append((job_id, PREFIX + profile_text(title, profile)))
+            text = PREFIX + profile_text(title, profile)
+            texts.append((job_id, text))
     else:
-        for job_id, title, description in conn.execute(
-                "select id, title, description from raw.job_postings").fetchall():
-            texts.append((job_id, embedding_text(title, description)))
+        rows = conn.execute("""
+                            select
+                                id,
+                                title,
+                                description
+                            from
+                                raw.job_postings
+                            """).fetchall()
+        for job_id, title, description in rows:
+            text = embedding_text(title, description)
+            texts.append((job_id, text))
     return texts
 
 
-def cmd_embed(args):
+def cmd_embed(args: argparse.Namespace) -> None:
+    """Beágyazza az új vagy változott szövegeket, és elmenti a vektorokat.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        A parancssori argumentumok; a profiles mező dönti el, hogy a teljes szöveget
+        vagy a Claude-profilokat ágyazza be.
+    """
+    # Imported here, not at the top: the GitHub test run installs only pytest,
+    # and the tests import this file.
     from pgvector.psycopg import register_vector
     from sentence_transformers import SentenceTransformer
 
-    key = PROFILE_KEY if args.profiles else MODEL
+    if args.profiles:
+        key = PROFILE_KEY
+    else:
+        key = MODEL
+
     with connect() as conn:
         register_vector(conn)
         rows = texts_to_embed(conn, args.profiles)
-        done = dict(conn.execute("select job_id, text_sha from features.job_embeddings where model = %s",
-                                (key,)).fetchall())
+
+        # Only new or changed texts are embedded again: the stored hash shows
+        # which text each saved vector was made from.
+        stored = conn.execute(
+            """
+            select
+                job_id,
+                text_sha
+            from
+                features.job_embeddings
+            where
+                model = %s
+            """, (key,)).fetchall()
+        done = {}
+        for job_id, sha in stored:
+            done[job_id] = sha
+
         todo = []
         for job_id, text in rows:
-            if done.get(job_id) != text_sha(text):
+            new_sha = text_sha(text)
+            if done.get(job_id) != new_sha:
                 todo.append((job_id, text))
-        print(f"{len(rows)} texts, {len(todo)} to embed as {key}", flush=True)
-        if not todo:
+
+        text_count = len(rows)
+        todo_count = len(todo)
+        print(f"{text_count} texts, {todo_count} to embed as {key}", flush=True)
+        if todo_count == 0:
             return
+
+        texts = []
+        for job_id, text in todo:
+            texts.append(text)
+
         model = SentenceTransformer(MODEL)
-        texts = [t for _, t in todo]
-        lengths = [len(ids) for ids in model.tokenizer(texts)["input_ids"]]
+        # The model reads only the first MAX_TOKENS tokens; the token counts show
+        # which texts it could not read to the end.
+        tokenized = model.tokenizer(texts)
+        lengths = []
+        for token_ids in tokenized["input_ids"]:
+            lengths.append(len(token_ids))
         vectors = model.encode(texts, batch_size=16, normalize_embeddings=True, show_progress_bar=True)
-        for (job_id, text), n_tokens, vector in zip(todo, lengths, vectors):
+
+        for i in range(todo_count):
+            job_id, text = todo[i]
+            sha = text_sha(text)
+            truncated = lengths[i] > MAX_TOKENS
             conn.execute(
                 """
                 insert into
-                    features.job_embeddings 
+                    features.job_embeddings
                     (
                         job_id,
                         model,
@@ -90,65 +204,124 @@ def cmd_embed(args):
                         text_sha,
                         truncated)
                 values (%s, %s, %s, %s, %s)
-                on conflict 
+                on conflict
                     (job_id, model) do update set embedding = excluded.embedding,
                     text_sha = excluded.text_sha, truncated = excluded.truncated, embedded_at = now()""",
-                (job_id, key, vector, text_sha(text), n_tokens > MAX_TOKENS))
+                (job_id, key, vectors[i], sha, truncated))
         conn.commit()
-        truncated = sum(n > MAX_TOKENS for n in lengths)
-        print(f"stored {len(todo)}; {truncated} longer than {MAX_TOKENS} tokens (the model reads the start only)")
+
+        truncated_count = 0
+        for n_tokens in lengths:
+            if n_tokens > MAX_TOKENS:
+                truncated_count += 1
+        print(f"stored {todo_count}; {truncated_count} longer than {MAX_TOKENS} tokens (the model reads the start only)")
 
 
-def nearest(conn, job_id, candidate_ids, k, key=MODEL):
-    """The k candidates closest to job_id by cosine distance; job_id itself is never returned.
+def nearest(conn: Connection, job_id: str, candidates: list[str], k: int, key: str = MODEL) -> list[tuple[str, float]]:
+    """Megkeresi a jelöltek közül a k leghasonlóbbat egy hirdetéshez.
 
-    key: which embeddings to compare, MODEL (full text) or PROFILE_KEY (Claude profiles).
+    Parameters
+    ----------
+    conn : Connection
+        Nyitott kapcsolat a jobs adatbázishoz.
+    job_id : str
+        A hirdetés, amelyhez a hasonlókat keresi. Saját magát sosem adja vissza.
+    candidates : list[str]
+        A hirdetések, amelyek közül választhat.
+    k : int
+        Legfeljebb ennyi hirdetést ad vissza.
+    key : str, optional
+        Melyik beágyazásokat hasonlítja: MODEL (teljes szöveg, alapértelmezett)
+        vagy PROFILE_KEY (Claude-profilok).
+
+    Returns
+    -------
+    list[tuple[str, float]]
+        (job_id, hasonlóság) párok, a leghasonlóbbal kezdve. A hasonlóság
+        1 mínusz a koszinusztávolság.
     """
     return conn.execute(
         """
-        select 
+        select
             e.job_id,
+            -- <=> is the cosine distance in pgvector; 1 - distance is the similarity
             1 - (e.embedding <=> q.embedding) as similarity
-        from 
+        from
             features.job_embeddings e
         join
-            features.job_embeddings q 
-        on 
+            features.job_embeddings q
+        on
             q.job_id = %s and q.model = e.model
-        where 
+        where
             e.model = %s and
             e.job_id = any(%s)
             and e.job_id <> %s
         order by
             e.embedding <=> q.embedding
-        limit 
+        limit
             %s
         """,
-        (job_id, key, list(candidate_ids), job_id, k)).fetchall()
+        (job_id, key, candidates, job_id, k)).fetchall()
 
 
-def cmd_neighbors(args):
+def cmd_neighbors(args: argparse.Namespace) -> None:
+    """Kiírja egy hirdetés leghasonlóbb címkézett tanítóhirdetéseit.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        A parancssori argumentumok: job_id (a vizsgált hirdetés) és k (hány
+        szomszédot írjon ki).
+    """
     split = read_split()
-    train = [i for i, r in split.items() if r["split"] == "train"]
+    train = []
+    for job_id, row in split.items():
+        if row["split"] == "train":
+            train.append(job_id)
+
     with connect() as conn:
-        title = dict(conn.execute("select id, title from raw.job_postings").fetchall())
+        rows = conn.execute("""
+                            select
+                                id,
+                                title
+                            from
+                                raw.job_postings
+                            """).fetchall()
+        titles = {}
+        for job_id, title in rows:
+            titles[job_id] = title
+
         own = split.get(args.job_id)
-        print(f"{args.job_id}: {title[args.job_id]}"
-            + (f"  [your label: {own['label']}, {own['split']}]" if own else "  [not labelled]"))
-        for job_id, similarity in nearest(conn, args.job_id, train, args.k):
-            print(f"  {similarity:.3f}  {split[job_id]['label']:<13} {title[job_id]}")
+        if own:
+            note = f"  [your label: {own['label']}, {own['split']}]"
+        else:
+            note = "  [not labelled]"
+        print(f"{args.job_id}: {titles[args.job_id]}{note}")
+
+        neighbours = nearest(conn, args.job_id, train, args.k)
+        for job_id, similarity in neighbours:
+            label = split[job_id]["label"]
+            print(f"  {similarity:.3f}  {label:<13} {titles[job_id]}")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    sub = parser.add_subparsers(dest="cmd", required=True)
-    p_embed = sub.add_parser("embed")
-    p_embed.add_argument("--profiles", action="store_true", help="embed the Claude profiles")
-    p_nb = sub.add_parser("neighbors")
-    p_nb.add_argument("job_id")
-    p_nb.add_argument("--k", type=int, default=5)
+def main() -> None:
+    """Beolvassa a parancssort, és lefuttatja a kért parancsot (embed vagy neighbors)."""
+    first_doc_line = __doc__.splitlines()[0]
+    parser = argparse.ArgumentParser(description=first_doc_line)
+    commands = parser.add_subparsers(dest="cmd", required=True)
+
+    embed_parser = commands.add_parser("embed")
+    embed_parser.add_argument("--profiles", action="store_true", help="embed the Claude profiles")
+
+    neighbors_parser = commands.add_parser("neighbors")
+    neighbors_parser.add_argument("job_id")
+    neighbors_parser.add_argument("--k", type=int, default=5)
+
     args = parser.parse_args()
-    {"embed": cmd_embed, "neighbors": cmd_neighbors}[args.cmd](args)
+    if args.cmd == "embed":
+        cmd_embed(args)
+    elif args.cmd == "neighbors":
+        cmd_neighbors(args)
 
 
 if __name__ == "__main__":

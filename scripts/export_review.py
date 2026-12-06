@@ -1,67 +1,149 @@
-"""The evening review's input from the database: napi_allasok_<day>.json.
+"""Az esti átnézés bemenete az adatbázisból: napi_allasok_<nap>.json.
 
-Until 2026-11-16 the evening review read the collector's JSON file (allasok_<day>.json).
-Now it reads the same day's relevant postings from marts.mart_relevant_postings, so
-every source that reaches the database is in one place (profession.hu, NoFluffJobs,
-Indeed, and later LinkedIn and the company job boards). The fields keep the names of
-the old file, so the review's instructions hardly change.
+2026-11-16-ig az esti átnézés a gyűjtő JSON-fájlját olvasta (allasok_<nap>.json).
+Most az aznapi releváns hirdetéseket a marts.mart_relevant_postings táblából kapja,
+így minden forrás, ami az adatbázisba jut, egy helyen van (profession.hu, NoFluffJobs,
+Indeed, később a LinkedIn és a cégek állásoldalai). A mezők a régi fájl neveit tartják,
+így az átnézés utasításain alig kell változtatni.
 
     python scripts/export_review.py 2026-11-16 ../allasfigyelo
 
-The v5 scores are NOT in this file on purpose: the review scores the postings itself
-first, and reads llm_pontok_<day>.json only after that (two independent opinions).
+A napi LLM-pontszámok szándékosan NINCSENEK ebben a fájlban: az átnézés előbb maga
+pontoz, és csak utána olvassa be az llm_pontok_<nap>.json-t (két független vélemény).
 """
+
+from __future__ import annotations
+
 import json
 import os
 import pathlib
 import sys
 
 # The work modes of the mart, back to the labels of the old JSON file.
-PLACE_LABELS = {"remote": "Tavmunka/Remote", "hybrid": "Hibrid/Home office",
-                "any": "Barmilyen (helyszini is)"}
+PLACE_LABELS = {
+    "remote": "Tavmunka/Remote",
+    "hybrid": "Hibrid/Home office",
+    "any": "Barmilyen (helyszini is)",
+}
 
 
-def review_item(row):
-    """One posting in the old JSON shape.
+def review_item(row: tuple[str | None, ...]) -> dict[str, str | None]:
+    """Egy hirdetést a régi JSON-fájl alakjára hoz.
 
-    row: (job_id, title, company, location, work_mode, source, url, techs, description,
-        salary_info), as the query in main() returns it.
-    Example: ("3051161", "Business Analyst", "Hiflylabs Zrt.", "Pest megye", "hybrid",
-            "profession.hu", "https://...", "", "Állás leírása ...", "")
-        -> {"id": "3051161", "title": "Business Analyst", ..., "placeLabel": "Hibrid/Home office",
-            "forras": "profession.hu", ...}
+    Parameters
+    ----------
+    row : tuple[str | None, ...]
+        (job_id, title, company, location, work_mode, source, url, techs,
+        description, salary_info), ahogy a main() lekérdezése adja.
+
+    Returns
+    -------
+    dict[str, str | None]
+        A hirdetés a régi mezőnevekkel, például
+        {"id": "3051161", "title": "Business Analyst", ...,
+        "placeLabel": "Hibrid/Home office", "forras": "profession.hu", ...}.
     """
     job_id, title, company, location, work_mode, source, url, techs, description, salary = row
     place = PLACE_LABELS.get(work_mode, "")
-    return {"id": job_id, "title": title, "company": company or "", "location": location or "",
-            "placeLabel": place, "url": url or "", "salaryInfo": salary or "", "forras": source,
-            "techs": techs or "", "description": description or ""}
+    # The old file had text in every field, so a missing value (None) becomes "".
+    item = {
+        "id": job_id,
+        "title": title,
+        "company": company or "",
+        "location": location or "",
+        "placeLabel": place,
+        "url": url or "",
+        "salaryInfo": salary or "",
+        "forras": source,
+        "techs": techs or "",
+        "description": description or "",
+    }
+    return item
 
 
-def review_file(day, rows, alerts):
-    """The whole file as a dict. alerts: the collector's warnings of that day (riasztasok)."""
+def review_file(day: str, rows: list[tuple[str | None, ...]], alerts: list[str]) -> dict[str, object]:
+    """Összeállítja a teljes napi fájl tartalmát.
+
+    Parameters
+    ----------
+    day : str
+        A nap, például "2026-11-16".
+    rows : list[tuple[str | None, ...]]
+        A hirdetések sorai, ahogy a main() lekérdezése adja.
+    alerts : list[str]
+        A gyűjtő aznapi figyelmeztetései (riasztások).
+
+    Returns
+    -------
+    dict[str, object]
+        A fájl tartalma: datum, forras, riasztasok és allasok kulccsal.
+    """
     postings = []
     for row in rows:
-        postings.append(review_item(row))
-    return {"datum": day, "forras": "adatbazis", "riasztasok": alerts, "allasok": postings}
+        item = review_item(row)
+        postings.append(item)
+    content = {
+        "datum": day,
+        "forras": "adatbazis",
+        "riasztasok": alerts,
+        "allasok": postings,
+    }
+    return content
 
 
-def collector_alerts(data_dir, day):
-    """The warnings in the collector's own file (e.g. "profession.hu: 0 hirdetes"), or []."""
-    path = pathlib.Path(data_dir) / f"allasok_{day}.json"
+def collector_alerts(data_dir: str | pathlib.Path, day: str) -> list[str]:
+    """Kiolvassa a gyűjtő aznapi figyelmeztetéseit a saját fájljából.
+
+    Parameters
+    ----------
+    data_dir : str | pathlib.Path
+        A napi fájlok mappája (allasfigyelo).
+    day : str
+        A nap, például "2026-11-16".
+
+    Returns
+    -------
+    list[str]
+        A figyelmeztetések, például ["profession.hu: 0 hirdetes"]. Üres lista, ha
+        a fájl nem létezik, vagy nincs benne figyelmeztetés.
+    """
+    # The collector's warnings are not in the database, only in its own daily file.
+    folder = pathlib.Path(data_dir)
+    path = folder / f"allasok_{day}.json"
     if not path.exists():
         return []
-    daily = json.loads(path.read_text(encoding="utf-8"))
-    return daily.get("riasztasok") or []
+    text = path.read_text(encoding="utf-8")
+    daily = json.loads(text)
+    alerts = daily.get("riasztasok")
+    if not alerts:
+        return []
+    return alerts
 
 
-def main(day, data_dir):
+def main(day: str, data_dir: str) -> int:
+    """Megírja egy nap napi_allasok_<nap>.json fájlját az adatbázisból.
+
+    Parameters
+    ----------
+    day : str
+        A nap, például "2026-11-16".
+    data_dir : str
+        A napi fájlok mappája; ide kerül az új fájl.
+
+    Returns
+    -------
+    int
+        A program kilépési kódja: 0, ha sikerült.
+    """
+    # Imported here, not at the top: the GitHub test run installs only pytest,
+    # and the tests import this file.
     import psycopg
 
-    with psycopg.connect(os.environ.get("DATABASE_URL", "dbname=jobs")) as conn:
+    database_url = os.environ.get("DATABASE_URL", "dbname=jobs")
+    with psycopg.connect(database_url) as conn:
         rows = conn.execute(
             """
-            select 
+            select
                 m.job_id,
                 m.title,
                 m.company,
@@ -74,25 +156,33 @@ def main(day, data_dir):
                 r.salary_info
             from
                 marts.mart_relevant_postings m
-            join 
-                raw.job_postings r 
-            on 
+            join
+                raw.job_postings r
+            on
                 r.id = m.job_id
             where
                 m.collected_on = %s
-            order by 
+            order by
                 m.source,
                 m.company,
                 m.title
             """, (day,)).fetchall()
-    content = review_file(day, rows, collector_alerts(data_dir, day))
-    path = pathlib.Path(data_dir) / f"napi_allasok_{day}.json"
-    path.write_text(json.dumps(content, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"wrote {path.name}: {len(content['allasok'])} postings")
+
+    alerts = collector_alerts(data_dir, day)
+    content = review_file(day, rows, alerts)
+
+    folder = pathlib.Path(data_dir)
+    path = folder / f"napi_allasok_{day}.json"
+    json_text = json.dumps(content, ensure_ascii=False, indent=1)
+    path.write_text(json_text, encoding="utf-8")
+
+    posting_count = len(content["allasok"])
+    print(f"wrote {path.name}: {posting_count} postings")
     return 0
 
 
 if __name__ == "__main__":
     if len(sys.argv) != 3:
         sys.exit(__doc__)
-    sys.exit(main(sys.argv[1], sys.argv[2]))
+    exit_code = main(sys.argv[1], sys.argv[2])
+    sys.exit(exit_code)
