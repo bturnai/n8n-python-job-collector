@@ -1,18 +1,19 @@
-"""Node "Keresesi URL-ek": builds the profession.hu search-result URLs.
+"""„Keresesi URL-ek” node: összeállítja a profession.hu keresési URL-jeit.
 
-One URL per keyword, location filter and result page:
-12 keywords x (3 + 2 + 3 pages) = 96 URLs.
+Kulcsszavanként, helyszínszűrőnként és találati oldalanként egy URL:
+12 kulcsszó × (3 + 2 + 3 oldal) = 96 URL.
 
-A search URL looks like this (32 zeros in the middle, shortened here):
+Egy keresési URL így néz ki (középen 32 nulla, itt rövidítve):
     https://www.profession.hu/allasok/2,0,0,python,0,0,...,0,6
                                       |      |              |
-                                    page  keyword   location filter
+                                    oldal kulcsszó    helyszínszűrő
 """
 
 KEYWORDS = [
     "data",
     "analyst",
-    "elemzo",  # without accents: 'adatelemzo' falls back to a generic list
+    # Without accents: 'adatelemzo' falls back to a generic list.
+    "elemzo",
     "python",
     "machine-learning",
     "deep-learning",
@@ -42,23 +43,48 @@ LOCATION_FILTERS = [
 UNUSED_POSITIONS = ",".join(["0"] * 32)
 
 
-def build_search_url(page, keyword, location_code):
-    """Example: build_search_url(2, "python", 6) -> ".../allasok/2,0,0,python,0,...,0,6" """
+def build_search_url(page: int, keyword: str, location_code: int) -> str:
+    """Összeállít egy keresési URL-t.
+
+    Parameters
+    ----------
+    page : int
+        A találati oldal sorszáma, 1-től.
+    keyword : str
+        A keresett kulcsszó.
+    location_code : int
+        A helyszínszűrő kódja; 0 esetén nincs szűrés.
+
+    Returns
+    -------
+    str
+        Például build_search_url(2, "python", 6) → ".../allasok/2,0,0,python,0,...,0,6".
+    """
     url = f"https://www.profession.hu/allasok/{page},0,0,{keyword},{UNUSED_POSITIONS}"
     if location_code != 0:
         url = url + "," + str(location_code)
     return url
 
 
-def main(items):
+def main(items: list[dict]) -> list[dict]:
+    """Minden kulcsszóra, helyszínszűrőre és oldalra egy keresési elemet készít.
+
+    Parameters
+    ----------
+    items : list[dict]
+        A node bemenete; nem használja, csak az n8n adja át.
+
+    Returns
+    -------
+    list[dict]
+        Keresésenként egy elem: url, keyword, placeLabel és page.
+    """
     search_items = []
     for keyword in KEYWORDS:
         for location in LOCATION_FILTERS:
-            for page in range(1, location["pages"] + 1):
-                search_items.append({"json": {
-                    "url": build_search_url(page, keyword, location["code"]),
-                    "keyword": keyword,
-                    "placeLabel": location["label"],
-                    "page": page,
-                }})
+            last_page = location["pages"]
+            for page in range(1, last_page + 1):
+                url = build_search_url(page, keyword, location["code"])
+                search_item = {"url": url, "keyword": keyword, "placeLabel": location["label"], "page": page}
+                search_items.append({"json": search_item})
     return search_items

@@ -1,20 +1,31 @@
-"""Node "Duplikatumok kiszurese": removes duplicates within one run.
+"""„Duplikatumok kiszurese” node: kiszűri az egy futáson belüli duplikátumokat.
 
-The same job can appear twice in a run: from two sources, or re-posted on the
-same site under a new ID. The stored `seenKeys` only cover earlier runs; this
-node covers the current one.
+Ugyanaz az állás egy futásban kétszer is megjelenhet: két forrásból, vagy ugyanazon
+az oldalon új azonosítóval újra feladva. A mentett `seenKeys` csak a korábbi
+futásokat fedi le; ez a node a mostanit.
 
-Two jobs count as the same when their company and title match (see
-`dedupe_key` in common.py). The first one is kept.
+Két állás akkor ugyanaz, ha a cég és a cím egyezik (lásd a common.py `dedupe_key`
+függvényét). Az elsőt tartja meg.
 """
+
 from common import dedupe_key
 
 
-def find_stats(items):
-    """The profession.hu page statistics, or None.
+def find_stats(items: list[dict]) -> dict | None:
+    """Megkeresi a profession.hu oldalstatisztikáit.
 
-    The filter node puts them (`stats`) on each of its jobs, or on its "no new
-    job" marker when it found nothing new.
+    A szűrő node minden állására ráteszi őket (`stats`), vagy a „nincs új állás”
+    jelzőre, ha nem talált újat.
+
+    Parameters
+    ----------
+    items : list[dict]
+        A node bemeneti elemei.
+
+    Returns
+    -------
+    dict | None
+        Az első talált statisztika, vagy None.
     """
     for item in items:
         if item["json"].get("stats"):
@@ -22,7 +33,38 @@ def find_stats(items):
     return None
 
 
-def main(items):
+def any_job_has_stats(jobs: list[dict]) -> bool:
+    """Megmondja, hogy van-e statisztika legalább egy megtartott álláson.
+
+    Parameters
+    ----------
+    jobs : list[dict]
+        A megtartott állások, n8n-elemekként.
+
+    Returns
+    -------
+    bool
+        True, ha legalább egynek van `stats` mezője.
+    """
+    for job in jobs:
+        if job["json"].get("stats"):
+            return True
+    return False
+
+
+def main(items: list[dict]) -> list[dict]:
+    """Megtartja minden cég–cím párból az első állást.
+
+    Parameters
+    ----------
+    items : list[dict]
+        Az összes forrás állásai, n8n-elemekként.
+
+    Returns
+    -------
+    list[dict]
+        A megtartott állások; ha egy sem maradt, egyetlen „nincs új állás” jelző.
+    """
     keys_already_kept = set()
     kept_jobs = []
     stats = find_stats(items)
@@ -56,6 +98,6 @@ def main(items):
     # The report needs the page statistics to tell a quiet day from a blocked
     # site. If only the remote APIs brought jobs, no kept job carries them, so a
     # marker passes them on.
-    if stats is not None and not any(job["json"].get("stats") for job in kept_jobs):
+    if stats is not None and not any_job_has_stats(kept_jobs):
         kept_jobs.append({"json": {"__empty": True, "stats": stats}})
     return kept_jobs

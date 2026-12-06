@@ -1,14 +1,18 @@
-"""Node "Riport osszeallitasa": writes the day's raw job list and updates the state.
+"""„Riport osszeallitasa” node: megírja a nap nyers álláslistáját, és frissíti az állapotot.
 
-n8n only collects; the evening Claude Code review scores every job against the
-real CV. So each job leaves here unscored (`score: null`, `pontozatlan: true`),
-and every collected job is marked as seen so it is not collected again.
+Az n8n csak gyűjt; az esti Claude Code-átnézés pontoz minden állást a valódi CV
+alapján. Ezért minden állás pontozatlanul megy tovább (`score: null`,
+`pontozatlan: true`), és minden begyűjtött állás látottnak jelölődik, hogy ne
+gyűjtsük újra.
 
-Output fields, each written to a file by the following nodes:
-  markdown      -> allasok_<date>.md    (short human-readable note)
-  jsonTartalom  -> allasok_<date>.json  (read by the evening review)
-  latottTartalom -> latott.json         (the updated de-duplication state)
+A kimeneti mezők, mindegyiket a következő node-ok írják fájlba:
+  markdown       -> allasok_<dátum>.md    (rövid, embernek szóló jegyzet)
+  jsonTartalom   -> allasok_<dátum>.json  (ezt olvassa az esti átnézés)
+  latottTartalom -> latott.json           (a frissített duplikátumszűrő-állapot)
 """
+
+from datetime import datetime
+
 from common import day_str, dedupe_key, js_str, now_local, split_state, to_json
 
 # We remember at most this many job IDs (and keys). Older ones are dropped,
@@ -16,26 +20,49 @@ from common import day_str, dedupe_key, js_str, now_local, split_state, to_json
 STATE_LIMIT = 3000
 
 
-def add_new_values(old_values, new_values):
-    """Return the old values followed by the new ones, without duplicates.
+def add_new_values(old_values: list[str], new_values: list[str]) -> list[str]:
+    """A régi értékek után fűzi az újakat, ismétlés nélkül.
 
-    The order is kept, and only the newest STATE_LIMIT values remain.
-    Example: add_new_values(["a", "b"], ["b", "c"])  ->  ["a", "b", "c"]
+    A sorrend megmarad, és csak a legújabb STATE_LIMIT érték marad meg.
+
+    Parameters
+    ----------
+    old_values : list[str]
+        Az eddig megjegyzett értékek, a legrégebbivel kezdve.
+    new_values : list[str]
+        A most hozzáadandó értékek.
+
+    Returns
+    -------
+    list[str]
+        Például add_new_values(["a", "b"], ["b", "c"]) → ["a", "b", "c"].
     """
     result = []
-    already_added = set()  # a set answers "is it already in?" quickly
-    for value in old_values + new_values:
+    # A set answers "is it already in?" quickly.
+    already_added = set()
+    all_values = old_values + new_values
+    for value in all_values:
         if value not in already_added:
             result.append(value)
             already_added.add(value)
-    return result[-STATE_LIMIT:]  # the last STATE_LIMIT items are the newest
+    # The last STATE_LIMIT items are the newest.
+    return result[-STATE_LIMIT:]
 
 
-def to_review_job(job):
-    """Convert one collected job to the format the evening review reads.
+def to_review_job(job: dict) -> dict:
+    """Egy begyűjtött állást az esti átnézés formátumára hoz.
 
-    The score fields stay empty: n8n only collects, the review scores.
-    `job.get("title") or ""` gives "" when the field is missing or None.
+    A pontozási mezők üresek maradnak: az n8n csak gyűjt, az átnézés pontoz.
+
+    Parameters
+    ----------
+    job : dict
+        A begyűjtött állás.
+
+    Returns
+    -------
+    dict
+        Az állás az átnézés mezőneveivel; a hiányzó vagy None mezőkből "" vagy [] lesz.
     """
     return {
         "id": js_str(job.get("id")),
@@ -61,49 +88,101 @@ def to_review_job(job):
     }
 
 
-def find_stats(items):
-    """The profession.hu page statistics passed on by the dedupe node, or None."""
+def find_stats(items: list[dict]) -> dict | None:
+    """Megkeresi a dedupe node által továbbadott profession.hu-oldalstatisztikát.
+
+    Parameters
+    ----------
+    items : list[dict]
+        A node bemeneti elemei, az állapot nélkül.
+
+    Returns
+    -------
+    dict | None
+        Az első talált statisztika, vagy None.
+    """
     for item in items:
         if item["json"].get("stats"):
             return item["json"]["stats"]
     return None
 
 
-def source_alerts(stats):
-    """Warnings for the evening diagnostics; empty on a normal day.
+def source_alerts(stats: dict | None) -> list[str]:
+    """Figyelmeztetéseket készít az esti diagnosztikának; átlagos napon üres.
 
-    A day without new jobs is normal, but the result pages always list jobs
-    (about a thousand cards on 80 pages). Zero cards means the pages did not
-    arrive: the site blocks the download, or its HTML changed.
+    Új állás nélküli nap előfordul, de a találati oldalak mindig listáznak
+    állásokat (kb. ezer kártya 80 oldalon). A nulla kártya azt jelenti, hogy az
+    oldalak nem érkeztek meg: az oldal blokkolja a letöltést, vagy megváltozott a HTML-je.
+
+    Parameters
+    ----------
+    stats : dict | None
+        A profession.hu oldalstatisztikája, vagy None, ha nem jött.
+
+    Returns
+    -------
+    list[str]
+        A figyelmeztetések; üres lista, ha minden rendben.
     """
     if stats is None:
         return ["profession.hu: nincs adat a talalati oldalakrol (a letoltes vagy a feldolgozas elakadt)."]
     if stats.get("totalCards", 0) == 0:
-        return ["profession.hu: 0 hirdetes a letoltott talalati oldalakon. "
-                "Valoszinuleg blokkoljak a letoltest, vagy megvaltozott az oldal."]
+        return ["profession.hu: 0 hirdetes a letoltott talalati oldalakon. Valoszinuleg blokkoljak a letoltest, vagy megvaltozott az oldal."]
     return []
 
 
-def build_markdown(day, job_count, alerts=()):
-    """The short note saved next to the JSON list."""
-    warning = "".join(f"\n**Riasztas:** {alert}\n" for alert in alerts)
+def build_markdown(day: str, job_count: int, alerts: list[str] | tuple = ()) -> str:
+    """Megírja a JSON-lista mellé mentett rövid jegyzetet.
+
+    Parameters
+    ----------
+    day : str
+        A nap, például "2026-11-16".
+    job_count : int
+        Az aznap begyűjtött állások száma.
+    alerts : list[str] | tuple, optional
+        A figyelmeztetések; mindegyik külön „Riasztas” sorba kerül.
+
+    Returns
+    -------
+    str
+        A jegyzet Markdown-szövege.
+    """
+    warning = ""
+    for alert in alerts:
+        warning += f"\n**Riasztas:** {alert}\n"
     if job_count > 0:
-        return (f"# Allasfigyelo - nyers lista\n\n**Datum:** {day}\n\n"
-                f"{job_count} uj hirdetes gyujtve. Az ertekelest az esti atnezes vegzi.\n{warning}")
+        return f"# Allasfigyelo - nyers lista\n\n**Datum:** {day}\n\n{job_count} uj hirdetes gyujtve. Az ertekelest az esti atnezes vegzi.\n{warning}"
     return f"# Allasfigyelo\n\n**Datum:** {day}\n\nNem volt uj hirdetes.\n{warning}"
 
 
-def main(items, now=None):
+def main(items: list[dict], now: datetime | None = None) -> list[dict]:
+    """Összeállítja a napi álláslistát, a jegyzetet és a frissített állapotot.
+
+    Parameters
+    ----------
+    items : list[dict]
+        A mentett állapot és a futásban talált állások, n8n-elemekként.
+    now : datetime | None, optional
+        A mai dátum; csak a tesztek adják meg, hogy rögzített dátummal fussanak.
+
+    Returns
+    -------
+    list[dict]
+        Egy elem a fájlba írandó szövegekkel (markdown, jsonTartalom, latottTartalom)
+        és a fájlnevekkel.
+    """
     # 1. Separate the saved state from the jobs found in this run.
     state, rest = split_state(items)
     jobs = []
     for item in rest:
         job = item["json"]
+        # The "no new job" marker of an earlier node is not a real job.
         if job.get("__empty"):
-            continue  # the "no new job" marker of an earlier node, not a real job
+            continue
         jobs.append(job)
 
-    # 2. Today's date. Only the tests pass `now`, to get a fixed date.
+    # 2. Today's date.
     if now is None:
         now = now_local()
     day = day_str(now)
@@ -120,7 +199,8 @@ def main(items, now=None):
         if job.get("id"):
             new_ids.append(js_str(job.get("id")))
         key = dedupe_key(job.get("company"), job.get("title"))
-        if key != "|":  # "|" means both company and title were empty
+        # "|" means both company and title were empty.
+        if key != "|":
             new_keys.append(key)
     new_state = {
         "seenIds": add_new_values(state["seenIds"], new_ids),
@@ -131,6 +211,9 @@ def main(items, now=None):
     #    the alerts (since 2026-11-10; a blocked site went unnoticed for 10 days).
     stats = find_stats(rest)
     alerts = source_alerts(stats)
+    card_count = None
+    if stats:
+        card_count = stats.get("totalCards")
 
     # 6. One output item. The next n8n nodes write each text field to a file.
     job_list = {
@@ -138,7 +221,7 @@ def main(items, now=None):
         "atnezett": len(collected),
         "hiba": False,
         "pontozatlan": True,
-        "forrasok": {"profession.hu": {"talalatiKartyak": stats.get("totalCards") if stats else None}},
+        "forrasok": {"profession.hu": {"talalatiKartyak": card_count}},
         "riasztasok": alerts,
         "allasok": collected,
     }

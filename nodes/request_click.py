@@ -1,10 +1,12 @@
-"""Node "Kerelem rogzitese": records a one-click application request.
+"""„Kerelem rogzitese” node: rögzíti az egy kattintással küldött jelentkezési kérést.
 
-The daily e-mail has an "I want this" button per job, which opens the n8n webhook
-with the job in the query string (id, cim, ceg, url). The request file is picked
-up by the evening document-preparation task.
+A napi e-mailben minden állásnál van egy „Ezt kérem” gomb, ami megnyitja az n8n
+webhookot, az állással a lekérdezési paraméterekben (id, cim, ceg, url). A
+kérésfájlt az esti dokumentum-előkészítő feladat veszi fel.
 """
+
 import re
+from datetime import datetime
 
 from common import clock_str, day_str, iso_utc, js_slice, js_str, now_local, to_json
 
@@ -13,25 +15,50 @@ UNSAFE_ID_CHARACTERS = re.compile(r"[^A-Za-z0-9_-]")
 MAX_ID_LENGTH = 40
 
 
-def clean_job_id(raw_id):
-    """Make the job ID safe for a file name.
+def clean_job_id(raw_id: str | int | None) -> str:
+    """Fájlnévben is biztonságossá teszi az állásazonosítót.
 
-    Example: clean_job_id("44/79?<x>") -> "4479x";  clean_job_id(None) -> "ismeretlen"
+    Parameters
+    ----------
+    raw_id : str | int | None
+        Az azonosító a gomb lekérdezési paraméteréből.
+
+    Returns
+    -------
+    str
+        Például clean_job_id("44/79?<x>") → "4479x"; clean_job_id(None) → "ismeretlen".
     """
     job_id = js_str(raw_id)
     if job_id == "":
-        job_id = "ismeretlen"  # "unknown"
+        # "Unknown."
+        job_id = "ismeretlen"
     job_id = UNSAFE_ID_CHARACTERS.sub("", job_id)
     return js_slice(job_id, 0, MAX_ID_LENGTH)
 
 
-def main(items, now=None):
+def main(items: list[dict], now: datetime | None = None) -> list[dict]:
+    """A webhook kéréséből egy kérésfájlt és a visszaigazoló oldal adatait készíti.
+
+    Parameters
+    ----------
+    items : list[dict]
+        A webhook egyetlen eleme; a gomb paraméterei a "query" alatt vannak.
+    now : datetime | None, optional
+        A kattintás időpontja; csak a tesztek adják meg, hogy rögzített idővel fussanak.
+
+    Returns
+    -------
+    list[dict]
+        Egy elem: filename, tartalom (a kérés JSON-szövege), pozicio és ceg.
+    """
     # 1. The webhook delivers one item; the button's parameters are in "query".
     query = {}
-    if len(items) > 0 and items[0]["json"].get("query"):
-        query = items[0]["json"]["query"]
+    if len(items) > 0:
+        first_item = items[0]["json"]
+        if first_item.get("query"):
+            query = first_item["query"]
 
-    # 2. Time of the click. Only the tests pass `now`, to get a fixed time.
+    # 2. Time of the click.
     if now is None:
         now = now_local()
     day = day_str(now)
@@ -39,20 +66,24 @@ def main(items, now=None):
     # 3. The request record that the evening task reads.
     job_id = clean_job_id(query.get("id"))
     record = {
-        "kert": iso_utc(now),  # when it was requested
+        # When it was requested.
+        "kert": iso_utc(now),
         "datum": day,
-        "forras": "egykattintas",  # source: the one-click button
+        # Source: the one-click button.
+        "forras": "egykattintas",
         "jobId": job_id,
         "pozicio": js_str(query.get("cim")),
         "ceg": js_str(query.get("ceg")),
         "url": js_str(query.get("url")),
-        "allapot": "uj",  # status: new
+        # Status: new.
+        "allapot": "uj",
     }
 
     # 4. One output item. The next n8n nodes save `tartalom` as `filename`, and
     #    use `pozicio` and `ceg` on the confirmation page.
+    clock = clock_str(now)
     output = {
-        "filename": f"kerelem_{day}_{clock_str(now)}_{job_id}.json",
+        "filename": f"kerelem_{day}_{clock}_{job_id}.json",
         "tartalom": to_json(record),
         "pozicio": record["pozicio"],
         "ceg": record["ceg"],

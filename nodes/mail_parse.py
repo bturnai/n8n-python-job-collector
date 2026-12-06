@@ -1,19 +1,20 @@
-"""Node "Ertesito levelek feldolgozasa": jobs from the saved NoFluffJobs and Indeed alert e-mails.
+"""„Ertesito levelek feldolgozasa” node: állások a mentett NoFluffJobs- és Indeed-értesítőkből.
 
-Input: the de-duplication state, plus one item per saved alert file
-(alert_mail.py wrote it, the "Extract from File" node put it under "data").
-Output: new, data-related jobs in the same shape as the profession.hu jobs,
-at most MAX_NEW; or one "no new job" marker.
+Bemenet: a duplikátumszűrő állapota, és mentett értesítőfájlonként egy elem (az
+alert_mail.py írta, az „Extract from File” node a "data" alá tette).
+Kimenet: új, adatos állások ugyanabban az alakban, mint a profession.hu-állások,
+legfeljebb MAX_NEW; vagy egyetlen „nincs új állás” jelző.
 
-The files stay in the folder and are read again every evening. That is fine:
-a job collected once is in the seen-list, so it is skipped the next time.
+A fájlok a mappában maradnak, és minden este újra beolvasódnak. Ez nem gond: egy
+egyszer begyűjtött állás a látottak listáján van, így legközelebb kimarad.
 
-The two sites write their alerts differently:
-- Indeed sends a plain-text part; each job is one block of lines (parse_indeed).
-- NoFluffJobs sends only HTML; each job is one table row (parse_nofluffjobs).
-Neither mail holds the full posting text, only a short snippet (Indeed) or
-nothing (NoFluffJobs).
+A két oldal másképp írja az értesítőt:
+- Az Indeed sima szöveges részt küld; minden állás egy sorblokk (parse_indeed).
+- A NoFluffJobs csak HTML-t küld; minden állás egy táblázatsor (parse_nofluffjobs).
+Egyik levél sem tartalmazza a teljes hirdetésszöveget, csak egy rövid kivonatot
+(Indeed) vagy semmit (NoFluffJobs).
 """
+
 import html
 import re
 
@@ -22,11 +23,11 @@ from common import collapse_ws, dedupe_key, js_trim, split_state
 # Same words as in filter_new.py. Both alerts send many non-data jobs
 # (an Indeed "Data engineer" alert also lists DevOps and welding engineers).
 DATA_TITLE_PATTERN = re.compile(
-    r"(data|adat|analy|analit|scien|machine learning|\bml\b|\bbi\b"
-    r"|business intelligence|python|\bsql\b|report|riport)",
+    r"(data|adat|analy|analit|scien|machine learning|\bml\b|\bbi\b|business intelligence|python|\bsql\b|report|riport)",
     re.IGNORECASE | re.ASCII,
 )
-MAX_NEW = 50  # safety limit, see MAX_NEW in filter_new.py
+# Safety limit, see MAX_NEW in filter_new.py.
+MAX_NEW = 50
 
 # The place labels the dbt staging model knows (stg_job_postings.sql).
 # The alerts do not say hybrid or on-site, so a job is "remote" only when its
@@ -35,8 +36,20 @@ REMOTE = "Tavmunka/Remote"
 ANY_PLACE = "Barmilyen (helyszini is)"
 
 
-def place_label(location):
-    """Example: place_label("távmunka") -> "Tavmunka/Remote",  place_label("Budapest") -> "Barmilyen (helyszini is)" """
+def place_label(location: str) -> str:
+    """A helyszínből munkavégzési címkét készít.
+
+    Parameters
+    ----------
+    location : str
+        Az állás helyszíne a levélből.
+
+    Returns
+    -------
+    str
+        Például place_label("távmunka") → "Tavmunka/Remote",
+        place_label("Budapest") → "Barmilyen (helyszini is)".
+    """
     lower = location.lower()
     if "távmunka" in lower or "remote" in lower:
         return REMOTE
@@ -64,20 +77,43 @@ INDEED_AGE = re.compile(r"^(Most adták fel|\d+ napja)$")
 EASY_APPLY = "Egyszerű jelentkezés"
 
 
-def split_company_location(line):
-    """Example: split_company_location("Nilfisk Production Kft. - Budapest 1117")
-    -> ("Nilfisk Production Kft.", "Budapest 1117")
+def split_company_location(line: str) -> tuple[str, str]:
+    """Szétválasztja a „cég - helyszín” sort.
 
-    The last " - " separates them, because a company name may hold one too.
+    Az utolsó " - " választja el őket, mert a cégnévben is lehet ilyen.
+
+    Parameters
+    ----------
+    line : str
+        A sor, például "Nilfisk Production Kft. - Budapest 1117".
+
+    Returns
+    -------
+    tuple[str, str]
+        A cég és a helyszín, például ("Nilfisk Production Kft.", "Budapest 1117");
+        ha nincs elválasztó, a teljes sor és "".
     """
     position = line.rfind(" - ")
     if position < 0:
         return line, ""
-    return line[:position], line[position + 3:]
+    company = line[:position]
+    location = line[position + 3 :]
+    return company, location
 
 
-def parse_indeed(text):
-    """Jobs from the plain-text part of an Indeed alert."""
+def parse_indeed(text: str) -> list[dict]:
+    """Kiolvassa az állásokat egy Indeed-értesítő szöveges részéből.
+
+    Parameters
+    ----------
+    text : str
+        A levél szöveges része.
+
+    Returns
+    -------
+    list[dict]
+        Az állások, a profession.hu-állásokkal azonos mezőkkel.
+    """
     jobs = []
     text = text.replace("\r\n", "\n")
     for block in text.split("\n\n"):
@@ -92,8 +128,9 @@ def parse_indeed(text):
         if len(lines) < 3:
             continue
         link = INDEED_LINK.match(lines[-1])
+        # For example the header or the footer of the mail.
         if link is None:
-            continue  # e.g. the header or the footer of the mail
+            continue
         host = link.group(1)
         job_key = link.group(2)
 
@@ -107,7 +144,7 @@ def parse_indeed(text):
                 continue
             snippet_lines.append(line)
 
-        jobs.append({
+        job = {
             "id": "indeed:" + job_key,
             "title": lines[0],
             "company": company,
@@ -119,7 +156,8 @@ def parse_indeed(text):
             "description": " ".join(snippet_lines),
             "salaryInfo": "",
             "forras": "indeed",
-        })
+        }
+        jobs.append(job)
     return jobs
 
 
@@ -153,60 +191,102 @@ TAG = re.compile(r"<[^>]+>")
 BASE64URL_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
 
-def decode_base64url(code):
-    """Example: decode_base64url("aHR0cHM6Ly9ub2ZsdWZmam9icy5jb20vaHU") -> "https://nofluffjobs.com/hu"
+def decode_base64url(code: str) -> str:
+    """Visszafejt egy base64url-kódolt szöveget.
 
-    The sandbox does not allow the base64 module, so it is done by hand:
-    every letter stands for a number 0-63, that is 6 bits. Written one after
-    the other, every 8 bits make one byte of the text. Leftover bits at the
-    end (fewer than 8) are padding. Returns "" if a letter is not base64url.
+    Parameters
+    ----------
+    code : str
+        A kódolt szöveg.
+
+    Returns
+    -------
+    str
+        A visszafejtett szöveg, például
+        decode_base64url("aHR0cHM6Ly9ub2ZsdWZmam9icy5jb20vaHU") → "https://nofluffjobs.com/hu";
+        "", ha valamelyik betű nem base64url.
     """
+    # The sandbox does not allow the base64 module, so it is done by hand:
+    # every letter stands for a number 0-63, that is 6 bits. Written one after
+    # the other, every 8 bits make one byte of the text. Leftover bits at the
+    # end (fewer than 8) are padding.
     bits = ""
     for letter in code.rstrip("="):
         number = BASE64URL_LETTERS.find(letter)
         if number < 0:
             return ""
-        bits += f"{number:06b}"  # 06b: binary, 6 digits, 0-padded
+        # 06b: binary, 6 digits, 0-padded.
+        bits += f"{number:06b}"
 
     data = bytearray()
     for start in range(0, len(bits) - 7, 8):
-        data.append(int(bits[start:start + 8], 2))  # 8 binary digits -> 0..255
+        eight_bits = bits[start : start + 8]
+        # 8 binary digits -> 0..255
+        data.append(int(eight_bits, 2))
     return data.decode("utf-8", "replace")
 
 
-def nofluffjobs_address(click_link):
-    """The posting's own address, without the tracking part.
+def nofluffjobs_address(click_link: str) -> str:
+    """Kiveszi a hirdetés saját címét a követőkódos linkből.
 
-    Example: "https://mail-link.nofluffjobs.com/click/6af6/aHR0cHM6Ly9ub2ZsdWZmam9icy5jb20vaHUvam9iL2J1eWluZy1zcGVjaWFsaXN0LXRlc3Nlcm8tYnVkYXBlc3Q_Y3JpdGVyaWE9/6af3"
-    -> "https://nofluffjobs.com/hu/job/buying-specialist-tessero-budapest"
-    Returns "" if the link is not a job link.
+    Parameters
+    ----------
+    click_link : str
+        A levélben lévő link, például
+        "https://mail-link.nofluffjobs.com/click/6af6/aHR0cHM6Ly9ub2ZsdWZmam9icy5jb20vaHUvam9iL2J1eWluZy1zcGVjaWFsaXN0LXRlc3Nlcm8tYnVkYXBlc3Q_Y3JpdGVyaWE9/6af3".
+
+    Returns
+    -------
+    str
+        A hirdetés címe, például
+        "https://nofluffjobs.com/hu/job/buying-specialist-tessero-budapest";
+        "", ha a link nem állásra mutat.
     """
     parts = click_link.split("/")
     # ["https:", "", "mail-link.nofluffjobs.com", "click", "6af6", "aHR0...", "6af3"]
     if len(parts) < 6 or parts[3] != "click":
         return ""
     address = decode_base64url(parts[5])
-    address = address.split("?")[0]  # drop "?criteria=&utm_source=email..."
-    if not address.startswith("https://nofluffjobs.com/") or "/job/" not in address:
+    # Drop "?criteria=&utm_source=email..."
+    address = address.split("?")[0]
+    if not address.startswith("https://nofluffjobs.com/"):
+        return ""
+    if "/job/" not in address:
         return ""
     return address
 
 
-def clean_text(fragment):
-    """HTML fragment -> plain text: tags out, entities decoded, spaces tidied.
+def clean_text(fragment: str) -> str:
+    """Egy HTML-darabból sima szöveget készít: címkék nélkül, visszafejtett entitásokkal, rendezett szóközökkel.
 
-    Example: clean_text(" <b>R&amp;D</b>  Analyst ") -> "R&D Analyst"
+    Parameters
+    ----------
+    fragment : str
+        A HTML-darab.
+
+    Returns
+    -------
+    str
+        Például clean_text(" <b>R&amp;D</b>  Analyst ") → "R&D Analyst".
     """
     text = TAG.sub(" ", fragment)
     text = html.unescape(text)
     return js_trim(collapse_ws(text))
 
 
-def text_pieces(fragment):
-    """The separate texts of an HTML fragment, in order.
+def text_pieces(fragment: str) -> list[str]:
+    """Egy HTML-darab különálló szövegei, sorrendben.
 
-    Example: text_pieces("<h1>Buying Specialist</h1><span>Tessero</span><span>in Budapest</span>")
-    -> ["Buying Specialist", "Tessero", "in Budapest"]
+    Parameters
+    ----------
+    fragment : str
+        A HTML-darab.
+
+    Returns
+    -------
+    list[str]
+        Például text_pieces("<h1>Buying Specialist</h1><span>Tessero</span><span>in Budapest</span>")
+        → ["Buying Specialist", "Tessero", "in Budapest"].
     """
     pieces = []
     for piece in TAG.split(fragment):
@@ -216,11 +296,23 @@ def text_pieces(fragment):
     return pieces
 
 
-def parse_nofluffjobs(page):
-    """Jobs from the HTML of a NoFluffJobs alert."""
+def parse_nofluffjobs(page: str) -> list[dict]:
+    """Kiolvassa az állásokat egy NoFluffJobs-értesítő HTML-jéből.
+
+    Parameters
+    ----------
+    page : str
+        A levél HTML-je.
+
+    Returns
+    -------
+    list[dict]
+        Az állások, a profession.hu-állásokkal azonos mezőkkel.
+    """
     jobs = []
     rows = page.split(ROW_START)
-    for row in rows[1:]:  # rows[0] is the part of the mail before the first job
+    # rows[0] is the part of the mail before the first job.
+    for row in rows[1:]:
         link = LINK_AND_CONTENT.search(row)
         if link is None:
             continue
@@ -249,11 +341,11 @@ def parse_nofluffjobs(page):
             continue
         company = pieces[-2]
         location = pieces[-1]
-        if location.startswith("in "):
-            location = location[3:]
+        location = location.removeprefix("in ")
 
-        jobs.append({
-            "id": "nofluffjobs:" + url.split("/job/")[1],
+        job_slug = url.split("/job/")[1]
+        job = {
+            "id": "nofluffjobs:" + job_slug,
             "title": title,
             "company": company,
             "location": location,
@@ -263,7 +355,8 @@ def parse_nofluffjobs(page):
             "description": "",
             "salaryInfo": salary,
             "forras": "nofluffjobs",
-        })
+        }
+        jobs.append(job)
     return jobs
 
 
@@ -271,27 +364,68 @@ def parse_nofluffjobs(page):
 # The node
 # ---------------------------------------------------------------------------
 
-def parse_mail(mail):
-    """Send a saved mail to the parser of its site. Unknown mails give []."""
+
+def parse_mail(mail: dict) -> list[dict]:
+    """A mentett levelet az oldalának megfelelő feldolgozóhoz küldi.
+
+    Parameters
+    ----------
+    mail : dict
+        Egy mentett értesítő (az alert_mail.py fájlja).
+
+    Returns
+    -------
+    list[dict]
+        A levél állásai; ismeretlen levélnél üres lista.
+    """
     if mail.get("forras") == "indeed":
-        return parse_indeed(mail.get("szoveg") or "")
+        text = mail.get("szoveg") or ""
+        return parse_indeed(text)
     if mail.get("forras") == "nofluffjobs":
-        return parse_nofluffjobs(mail.get("html") or "")
+        page = mail.get("html") or ""
+        return parse_nofluffjobs(page)
     return []
 
 
-def is_new_data_job(job, seen_ids, seen_keys):
-    """True if the job was not collected before and its title is data-related."""
+def is_new_data_job(job: dict, seen_ids: set[str], seen_keys: set[str]) -> bool:
+    """Megmondja, hogy új-e az állás, és adatos-e a címe.
+
+    Parameters
+    ----------
+    job : dict
+        Az állás.
+    seen_ids : set[str]
+        A korábbi futásokban látott azonosítók.
+    seen_keys : set[str]
+        A korábbi futásokban látott cég|cím kulcsok.
+
+    Returns
+    -------
+    bool
+        True, ha még nem gyűjtöttük, és a címe adatos.
+    """
     if job["id"] in seen_ids:
         return False
-    if dedupe_key(job["company"], job["title"]) in seen_keys:
+    key = dedupe_key(job["company"], job["title"])
+    if key in seen_keys:
         return False
-    if not DATA_TITLE_PATTERN.search(job["title"]):
-        return False
-    return True
+    title_is_data = DATA_TITLE_PATTERN.search(job["title"]) is not None
+    return title_is_data
 
 
-def main(items):
+def main(items: list[dict]) -> list[dict]:
+    """Kiolvassa az értesítőkből az új, adatos állásokat.
+
+    Parameters
+    ----------
+    items : list[dict]
+        A mentett állapot és az értesítőfájlok, n8n-elemekként.
+
+    Returns
+    -------
+    list[dict]
+        Legfeljebb MAX_NEW új állás; ha egy sincs, egyetlen „nincs új állás” jelző.
+    """
     # 1. Separate the saved state from the mail files.
     state, mail_items = split_state(items)
     seen_ids = set(state["seenIds"])
@@ -304,7 +438,8 @@ def main(items):
         mail = item["json"].get("data")
         if not isinstance(mail, dict):
             continue
-        jobs.extend(parse_mail(mail))
+        mail_jobs = parse_mail(mail)
+        jobs.extend(mail_jobs)
 
     # 3. The same job comes in several mails (Indeed repeats them for days): keep one.
     jobs_by_id = {}

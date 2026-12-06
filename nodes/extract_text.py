@@ -1,12 +1,13 @@
-"""Node "Hirdetes-szoveg kinyerese": plain text from a profession.hu job page.
+"""„Hirdetes-szoveg kinyerese” node: sima szöveg egy profession.hu-állásoldalból.
 
-Input: one item per selected job - the job card fields merged with the
-downloaded detail page (`data`). Output: the job card plus
-- `description`: the posting text and its tags, up to where the posting ends;
-- `requirements`, `tasks`, `nice_to_have`, `offer`: the posting's sections, as lists;
-- `tags`: profession.hu's own requirement tags (language, experience, education);
-- `techs`: profession.hu's technology tags, e.g. "PYTHON, SQL, GIT".
+Bemenet: kiválasztott állásonként egy elem – az álláskártya mezői a letöltött
+részletes oldallal (`data`) együtt. Kimenet: az álláskártya, kiegészítve ezekkel:
+- `description`: a hirdetés szövege a címkéivel, addig, ahol a hirdetés véget ér;
+- `requirements`, `tasks`, `nice_to_have`, `offer`: a hirdetés szakaszai, listaként;
+- `tags`: a profession.hu saját elvárás-címkéi (nyelv, tapasztalat, végzettség);
+- `techs`: a profession.hu technológia-címkéi, például "PYTHON, SQL, GIT".
 """
+
 import html
 import re
 
@@ -20,8 +21,9 @@ DESCRIPTION_HEADINGS = ["Allas leirasa", "Állás leírása"]
 # postings), but the HTML under it carries a fixed marker, the same on every page:
 #     <div id="requirements" itemprop="requirements"> ... </div>
 # So the sections are found by this marker, not by the heading.
+# Output field: itemprop on the page.
 SECTIONS = {
-    "requirements": "requirements",   # output field: itemprop on the page
+    "requirements": "requirements",
     "tasks": "tasks",
     "nice_to_have": "other",
     "offer": "offer",
@@ -41,16 +43,23 @@ BULLET_AT_START = re.compile(r"^[•·▪◦‣●○■□➢►\-*–]+\s*")
 # Where the posting ends on the page. Before these come the posting and its tags
 # ("Teljes munkaidő", "Angol középfok", "Nem kell tapasztalat"); after them the
 # company profile, its ratings, similar jobs and the site footer.
-DESCRIPTION_END_MARKERS = ["Egyéb adatok és információk", "Egyeb adatok es informaciok",
-                           "Hasonló állások", "Hasonlo allasok"]
+DESCRIPTION_END_MARKERS = ["Egyéb adatok és információk", "Egyeb adatok es informaciok", "Hasonló állások", "Hasonlo allasok"]
 
 
-def strip_html(html):
-    """Turn an HTML page into one line of plain text.
+def strip_html(page: str) -> str:
+    """Egy HTML-oldalt egyetlen sor sima szöveggé alakít.
 
-    Example: "<p>SQL&amp;Python</p>\\n<p>Remote</p>" -> "SQL&Python Remote"
+    Parameters
+    ----------
+    page : str
+        Az oldal HTML-je.
+
+    Returns
+    -------
+    str
+        Például "<p>SQL&amp;Python</p>\\n<p>Remote</p>" → "SQL&Python Remote".
     """
-    text = html
+    text = page
 
     # Drop <script> and <style> blocks with their content: they are code, not text.
     # [\s\S]*? means "any characters, as few as possible", so the match stops at
@@ -75,8 +84,21 @@ def strip_html(html):
     return text.strip()
 
 
-def find_first_heading(text, headings):
-    """Position of the first heading found in the text, or -1 if none is there."""
+def find_first_heading(text: str, headings: list[str]) -> int:
+    """Megkeresi az első előforduló címsort a szövegben.
+
+    Parameters
+    ----------
+    text : str
+        A szöveg.
+    headings : list[str]
+        A keresett címsorok, sorrendben.
+
+    Returns
+    -------
+    int
+        Az elsőként megtalált címsor pozíciója, vagy -1, ha egyik sincs benne.
+    """
     for heading in headings:
         position = text.find(heading)
         if position >= 0:
@@ -84,49 +106,85 @@ def find_first_heading(text, headings):
     return -1
 
 
-def find_end(text, markers):
-    """Position of the earliest end marker in the text, or -1 if none is there.
+def find_end(text: str, markers: list[str]) -> int:
+    """Megkeresi a szövegben legkorábban előforduló végjelzőt.
 
-    Example: find_end("posting ... Hasonló állások ... Egyéb adatok és információk", ...)
-    returns the position of "Hasonló állások", because it comes first.
+    Parameters
+    ----------
+    text : str
+        A szöveg.
+    markers : list[str]
+        A végjelzők.
+
+    Returns
+    -------
+    int
+        A legkorábbi végjelző pozíciója, vagy -1, ha egyik sincs benne. Például a
+        "hirdetés ... Hasonló állások ... Egyéb adatok és információk" szövegben a
+        „Hasonló állások” pozíciója, mert az van előbb.
     """
     earliest = -1
     for marker in markers:
         position = text.find(marker)
-        if position >= 0 and (earliest < 0 or position < earliest):
+        if position < 0:
+            continue
+        if earliest < 0 or position < earliest:
             earliest = position
     return earliest
 
 
-def html_to_lines(part):
-    """Turn a piece of HTML into a list of clean lines, one per list item or line.
+def html_to_lines(part: str) -> list[str]:
+    """Egy HTML-darabot tiszta sorok listájává alakít, listaelemenként vagy soronként egyet.
 
-    Works for all three ways companies write a section:
-    "<ul><li>SQL</li><li>Python</li></ul>"  -> ["SQL", "Python"]
-    "• SQL<br/>• Python"                   -> ["SQL", "Python"]
-    "<p>We need SQL.</p>"                   -> ["We need SQL."]
+    A cégek háromféleképpen írnak egy szakaszt, mindhármat kezeli:
+    "<ul><li>SQL</li><li>Python</li></ul>" → ["SQL", "Python"]
+    "• SQL<br/>• Python"                   → ["SQL", "Python"]
+    "<p>We need SQL.</p>"                   → ["We need SQL."]
+
+    Parameters
+    ----------
+    part : str
+        A HTML-darab.
+
+    Returns
+    -------
+    list[str]
+        A nem üres sorok, a sor eleji felsorolásjelek nélkül.
     """
     text = LINE_BREAK_TAG.sub("\n", part)
     text = ANY_TAG.sub(" ", text)
-    text = html.unescape(text)          # "&amp;" -> "&", "&#039;" -> "'"
+    # "&amp;" -> "&", "&#039;" -> "'"
+    text = html.unescape(text)
     lines = []
     for line in text.split("\n"):
-        line = re.sub(r"\s+", " ", line).strip()
+        line = re.sub(r"\s+", " ", line)
+        line = line.strip()
         line = BULLET_AT_START.sub("", line)
         if line != "":
             lines.append(line)
     return lines
 
 
-def read_section(page, itemprop):
-    """The lines of one section, found by its itemprop marker; [] if there is none.
+def read_section(page: str, itemprop: str) -> list[str]:
+    """Kiolvassa egy szakasz sorait az itemprop-jelzője alapján.
 
-    Example: read_section(page, "requirements") -> ["Magabiztos Python-tudás", "Erős SQL", ...]
+    Parameters
+    ----------
+    page : str
+        Az oldal HTML-je.
+    itemprop : str
+        A szakasz jelzője, például "requirements".
+
+    Returns
+    -------
+    list[str]
+        A szakasz sorai, például ["Magabiztos Python-tudás", "Erős SQL", ...];
+        üres lista, ha nincs ilyen szakasz.
     """
     match = re.search(r'itemprop="' + itemprop + r'"[^>]*>', page)
     if match is None:
         return []
-    rest = page[match.end():]
+    rest = page[match.end() :]
     end = len(rest)
     for marker in SECTION_END_MARKERS:
         position = rest.find(marker)
@@ -135,28 +193,48 @@ def read_section(page, itemprop):
     return html_to_lines(rest[:end])
 
 
-def read_tech_tags(page):
-    """profession.hu's technology tags as one text; "" if the page has none.
+def read_tech_tags(page: str) -> str:
+    """Kiolvassa a profession.hu technológia-címkéit egyetlen szövegként.
 
-    On the page: <div class="my-auto techStacks"><span class="bullet-wrapper">PYTHON</span>...</div>
-    Example: -> "PYTHON, SQL, GIT"
+    Az oldalon: <div class="my-auto techStacks"><span class="bullet-wrapper">PYTHON</span>...</div>
+
+    Parameters
+    ----------
+    page : str
+        Az oldal HTML-je.
+
+    Returns
+    -------
+    str
+        Például "PYTHON, SQL, GIT"; "", ha az oldalon nincs ilyen címke.
     """
     match = re.search(r'class="my-auto techStacks">(.*?)</div>', page, re.DOTALL)
     if match is None:
         return ""
     tags = []
-    for tag in re.findall(r'class="bullet-wrapper">(.*?)</span>', match.group(1), re.DOTALL):
-        tag = html.unescape(tag).strip()
+    raw_tags = re.findall(r'class="bullet-wrapper">(.*?)</span>', match.group(1), re.DOTALL)
+    for tag in raw_tags:
+        tag = html.unescape(tag)
+        tag = tag.strip()
         if tag != "":
             tags.append(tag)
     return ", ".join(tags)
 
 
-def read_requirement_tags(page):
-    """profession.hu's requirement tags: language, experience, education.
+def read_requirement_tags(page: str) -> list[str]:
+    """Kiolvassa a profession.hu elvárás-címkéit: nyelv, tapasztalat, végzettség.
 
-    On the page: <li class="sr-only"><h3> Elvárások </h3><ul><li> Angol középfok </li>...
-    Example: -> ["Angol középfok", "3-5 év tapasztalat", "Főiskola"]
+    Az oldalon: <li class="sr-only"><h3> Elvárások </h3><ul><li> Angol középfok </li>...
+
+    Parameters
+    ----------
+    page : str
+        Az oldal HTML-je.
+
+    Returns
+    -------
+    list[str]
+        Például ["Angol középfok", "3-5 év tapasztalat", "Főiskola"]; üres lista, ha nincs.
     """
     match = re.search(r"<h3>\s*Elvárások\s*</h3>\s*<ul>(.*?)</ul>", page, re.DOTALL)
     if match is None:
@@ -164,8 +242,19 @@ def read_requirement_tags(page):
     return html_to_lines(match.group(1))
 
 
-def get_page_html(fields):
-    """The downloaded page is in `data`; some HTTP node versions use `body`."""
+def get_page_html(fields: dict) -> str:
+    """Visszaadja a letöltött oldal HTML-jét.
+
+    Parameters
+    ----------
+    fields : dict
+        Egy elem json része; a HTML a `data` alatt van, néhány HTTP-node-verziónál a `body` alatt.
+
+    Returns
+    -------
+    str
+        A HTML, vagy "", ha egyik mező sincs kitöltve.
+    """
     if fields.get("data"):
         return fields["data"]
     if fields.get("body"):
@@ -173,14 +262,23 @@ def get_page_html(fields):
     return ""
 
 
-def main(items):
-    
-    
-    
+def main(items: list[dict]) -> list[dict]:
+    """Minden letöltött állásoldalból kinyeri a leírást, a szakaszokat és a címkéket.
+
+    Parameters
+    ----------
+    items : list[dict]
+        Kiválasztott állásonként egy elem: az álláskártya és a letöltött oldal.
+
+    Returns
+    -------
+    list[dict]
+        Állásonként egy elem: a kártya mezői a HTTP-mezők nélkül, kiegészítve a
+        description, requirements, tasks, nice_to_have, offer, tags és techs mezőkkel.
+    """
     jobs = []
     for item in items:
         fields = item["json"]
-
 
         job = {}
         for key, value in fields.items():
@@ -199,10 +297,12 @@ def main(items):
             description = text[start:]
         end = find_end(description, DESCRIPTION_END_MARKERS)
         if end > 0:
-            description = description[:end].strip()
+            description = description[:end]
+            description = description.strip()
         description = description[:DESCRIPTION_LIMIT]
         if description == "":
-            description = "(nem sikerult kinyerni)"  # "could not extract"
+            # "Could not extract."
+            description = "(nem sikerult kinyerni)"
 
         # 4. The sections and the tags, read from the HTML, not from the text.
         job["techs"] = read_tech_tags(page)

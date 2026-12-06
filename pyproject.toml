@@ -13,3 +13,8 @@ rag = ["sentence-transformers>=6.2", "pgvector>=0.5"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff.lint.per-file-ignores]
+# scripts/sync.py turns each node's "from common import" line into a comment,
+# so that import must stay on one line; isort-style sorting would wrap it.
+"nodes/*.py" = ["I001"]

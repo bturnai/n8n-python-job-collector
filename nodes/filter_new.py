@@ -1,12 +1,14 @@
-"""Node "Uj allasok szurese": parses profession.hu result pages into job cards.
+"""„Uj allasok szurese” node: a profession.hu találati oldalaiból álláskártyákat készít.
 
-Input: the de-duplication state, plus one item per downloaded result page. Each
-page item carries the HTML (`data`) merged with the search item that requested
-it (`placeLabel`), so a job keeps the location filter it was found under.
+Bemenet: a duplikátumszűrő állapota, és letöltött találati oldalanként egy elem.
+Minden oldal-elem a HTML-t (`data`) és az azt kérő keresési elemet (`placeLabel`)
+együtt hordozza, így egy állás megtartja a helyszínszűrőt, ahol megtalálták.
 
-Keeps the jobs that are not seen before (by ID or by company|title) and whose
-title looks data-related. At most MAX_NEW go on to the detail-page download.
+Azokat az állásokat tartja meg, amelyeket még nem látott (azonosító vagy cég|cím
+szerint), és amelyek címe adatosnak tűnik. Legfeljebb MAX_NEW megy tovább a
+részletes oldal letöltésére.
 """
+
 import re
 
 from common import decode_entities, dedupe_key, split_state
@@ -16,8 +18,7 @@ from common import decode_entities, dedupe_key, split_state
 # re.ASCII: JavaScript's \b only knows English letters, so in "éML" it still
 # finds "ML". Without re.ASCII, Python would treat "é" as a letter and miss it.
 DATA_TITLE_PATTERN = re.compile(
-    r"(data|adat|analy|analit|scien|machine learning|\bml\b|\bbi\b"
-    r"|business intelligence|python|\bsql\b|report|riport)",
+    r"(data|adat|analy|analit|scien|machine learning|\bml\b|\bbi\b|business intelligence|python|\bsql\b|report|riport)",
     re.IGNORECASE | re.ASCII,
 )
 
@@ -32,10 +33,21 @@ MAX_NEW = 50
 JOB_CARD_PATTERN = re.compile(r'<li class="advertisement-result-list-item"([^>]*)>')
 
 
-def read_attribute(attributes, name):
-    """The value of one HTML attribute, or "" if it is missing.
+def read_attribute(attributes: str, name: str) -> str:
+    """Kiolvassa egy HTML-attribútum értékét.
 
-    Example: read_attribute('data-prof-id="123" data-link="/x"', "data-prof-id") -> "123"
+    Parameters
+    ----------
+    attributes : str
+        Egy HTML-elem attribútumai szövegként.
+    name : str
+        Az attribútum neve.
+
+    Returns
+    -------
+    str
+        Az érték, vagy "", ha nincs ilyen attribútum. Például
+        read_attribute('data-prof-id="123" data-link="/x"', "data-prof-id") → "123".
     """
     match = re.search(name + r'="([^"]*)"', attributes)
     if match:
@@ -43,16 +55,42 @@ def read_attribute(attributes, name):
     return ""
 
 
-def first_attribute(attributes, name, fallback_name):
-    """Like read_attribute, but tries a second attribute name if the first is empty."""
+def first_attribute(attributes: str, name: str, fallback_name: str) -> str:
+    """Mint a read_attribute, de ha az első név üres, a másodikat próbálja.
+
+    Parameters
+    ----------
+    attributes : str
+        Egy HTML-elem attribútumai szövegként.
+    name : str
+        Az elsőként keresett attribútum.
+    fallback_name : str
+        A tartalék attribútum.
+
+    Returns
+    -------
+    str
+        Az első nem üres érték, vagy "".
+    """
     value = read_attribute(attributes, name)
     if value == "":
         value = read_attribute(attributes, fallback_name)
     return value
 
 
-def get_page_html(fields):
-    """The downloaded page is in `data`; some HTTP node versions use `body`."""
+def get_page_html(fields: dict) -> str:
+    """Visszaadja a letöltött oldal HTML-jét.
+
+    Parameters
+    ----------
+    fields : dict
+        Egy oldal-elem json része; a HTML a `data` alatt van, néhány HTTP-node-verziónál a `body` alatt.
+
+    Returns
+    -------
+    str
+        A HTML, vagy "", ha egyik mező sincs kitöltve.
+    """
     if fields.get("data"):
         return fields["data"]
     if fields.get("body"):
@@ -60,42 +98,89 @@ def get_page_html(fields):
     return ""
 
 
-def parse_job_card(attributes, place_label):
-    """Build one job from a card's attributes. Returns None if it has no link."""
-    title = decode_entities(first_attribute(attributes, "data-item-name", "data-prof-name"))
-    # Some titles end with a stray "}" from the page's markup.
-    if title.endswith("}"):
-        title = title[:-1]
+def parse_job_card(attributes: str, place_label: str) -> dict | None:
+    """Egy kártya attribútumaiból felépít egy állást.
 
-    link = decode_entities(read_attribute(attributes, "data-link"))
+    Parameters
+    ----------
+    attributes : str
+        A kártya <li> elemének attribútumai.
+    place_label : str
+        A helyszínszűrő címkéje, amivel az oldalt lekérték.
+
+    Returns
+    -------
+    dict | None
+        Az állás mezői, vagy None, ha a kártyán nincs link.
+    """
+    raw_title = first_attribute(attributes, "data-item-name", "data-prof-name")
+    title = decode_entities(raw_title)
+    # Some titles end with a stray "}" from the page's markup.
+    title = title.removesuffix("}")
+
+    raw_link = read_attribute(attributes, "data-link")
+    link = decode_entities(raw_link)
     if link == "":
         return None
 
-    location = decode_entities(read_attribute(attributes, "data-location-id"))
+    raw_location = read_attribute(attributes, "data-location-id")
+    location = decode_entities(raw_location)
+    company = read_attribute(attributes, "data-affiliation")
+    category = read_attribute(attributes, "data-category1")
+    salary = read_attribute(attributes, "data-item-variant")
     return {
         "id": first_attribute(attributes, "data-prof-id", "data-item-id"),
         "title": title,
-        "company": decode_entities(read_attribute(attributes, "data-affiliation")),
-        "location": location.replace("_", " "),  # "Budapest_V." -> "Budapest V."
-        "category": decode_entities(read_attribute(attributes, "data-category1")),
-        "salaryInfo": decode_entities(read_attribute(attributes, "data-item-variant")),
+        "company": decode_entities(company),
+        # "Budapest_V." -> "Budapest V."
+        "location": location.replace("_", " "),
+        "category": decode_entities(category),
+        "salaryInfo": decode_entities(salary),
         "placeLabel": place_label,
         "url": link,
     }
 
 
-def is_new_data_job(job, seen_ids, seen_keys):
-    """True if the job was not collected before and its title is data-related."""
+def is_new_data_job(job: dict, seen_ids: set[str], seen_keys: set[str]) -> bool:
+    """Megmondja, hogy új-e az állás, és adatos-e a címe.
+
+    Parameters
+    ----------
+    job : dict
+        Az állás a parse_job_card kimenetéből.
+    seen_ids : set[str]
+        A korábbi futásokban látott azonosítók.
+    seen_keys : set[str]
+        A korábbi futásokban látott cég|cím kulcsok.
+
+    Returns
+    -------
+    bool
+        True, ha még nem gyűjtöttük, és a címe adatos.
+    """
     if job["id"] in seen_ids:
         return False
-    if dedupe_key(job["company"], job["title"]) in seen_keys:
+    key = dedupe_key(job["company"], job["title"])
+    if key in seen_keys:
         return False
-    if not DATA_TITLE_PATTERN.search(job["title"]):
-        return False
-    return True
+    title_is_data = DATA_TITLE_PATTERN.search(job["title"]) is not None
+    return title_is_data
 
 
-def main(items):
+def main(items: list[dict]) -> list[dict]:
+    """Kiválogatja a találati oldalakról az új, adatos állásokat.
+
+    Parameters
+    ----------
+    items : list[dict]
+        A mentett állapot és a letöltött találati oldalak, n8n-elemekként.
+
+    Returns
+    -------
+    list[dict]
+        Legfeljebb MAX_NEW új állás, mindegyiken az oldalstatisztikával; ha egy sincs,
+        egyetlen „nincs új állás” jelző.
+    """
     # 1. Separate the saved state from the downloaded pages.
     state, pages = split_state(items)
     seen_ids = set(state["seenIds"])
@@ -130,7 +215,8 @@ def main(items):
     selected = new_jobs[:MAX_NEW]
 
     stats = {
-        "totalCards": total_cards,  # cards on all pages, repeats included
+        # Cards on all pages, repeats included.
+        "totalCards": total_cards,
         "unique": len(all_jobs),
         "fresh": len(new_jobs),
         "selected": len(selected),
@@ -143,7 +229,8 @@ def main(items):
 
     output = []
     for job in selected:
-        item = dict(job)  # a copy, so the original job dict is not modified
+        # A copy, so the original job dict is not modified.
+        item = dict(job)
         item["forras"] = "profession.hu"
         item["stats"] = stats
         output.append({"json": item})

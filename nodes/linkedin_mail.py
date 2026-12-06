@@ -1,10 +1,13 @@
-"""Node "Level kimentese" (LinkedIn job alerts): stores each alert e-mail raw.
+"""„Level kimentese” node (LinkedIn-állásértesítők): minden értesítő levelet nyersen elment.
 
-The analysis is done later by a Claude Code task; this node only saves the mail.
-The IMAP trigger does not mark mails as read, so it re-delivers them after every
-restart. The file name is therefore derived from the mail's content: the same
-mail always maps to the same name and is overwritten instead of duplicated.
+Az elemzést később egy Claude Code-feladat végzi; ez a node csak menti a levelet.
+Az IMAP-trigger nem jelöli olvasottnak a leveleket, ezért minden újraindítás után
+újra kézbesíti őket. A fájlnév ezért a levél tartalmából készül: ugyanaz a levél
+mindig ugyanazt a nevet kapja, és felülíródik, nem duplikálódik.
 """
+
+from datetime import datetime
+
 from common import day_str, js_hash, js_slice, js_str, mail_html, now_local, sender_address, to_json
 
 # Length limits for the stored parts of the mail.
@@ -13,8 +16,21 @@ TEXT_LIMIT = 20000
 HTML_LIMIT = 60000
 
 
-def main(items, now=None):
-    # Date of saving. Only the tests pass `now`, to get a fixed date.
+def main(items: list[dict], now: datetime | None = None) -> list[dict]:
+    """Minden levélből egy mentendő fájlt készít.
+
+    Parameters
+    ----------
+    items : list[dict]
+        Az IMAP-trigger levelei, n8n-elemekként.
+    now : datetime | None, optional
+        A mentés dátuma; csak a tesztek adják meg, hogy rögzített dátummal fussanak.
+
+    Returns
+    -------
+    list[dict]
+        Levelenként egy elem: filename és tartalom (a levél JSON-szövege).
+    """
     if now is None:
         now = now_local()
     day = day_str(now)
@@ -29,19 +45,23 @@ def main(items, now=None):
             received = str(mail["date"])
 
         # Same mail -> same fingerprint -> same file name (see the module docstring).
-        fingerprint = js_hash(
-            subject + "|" + received + "|" + js_slice(text, 0, FINGERPRINT_TEXT_LENGTH))
+        text_start = js_slice(text, 0, FINGERPRINT_TEXT_LENGTH)
+        fingerprint = js_hash(subject + "|" + received + "|" + text_start)
 
+        html = mail_html(mail)
         record = {
             "datum": day,
-            "erkezett": received,  # received
-            "felado": sender_address(mail.get("from")),  # sender
+            # Received.
+            "erkezett": received,
+            # Sender.
+            "felado": sender_address(mail.get("from")),
             "targy": subject,
             "szoveg": js_slice(text, 0, TEXT_LIMIT),
-            "html": js_slice(mail_html(mail), 0, HTML_LIMIT),
+            "html": js_slice(html, 0, HTML_LIMIT),
         }
-        saved_mails.append({"json": {
+        output = {
             "filename": f"linkedin_{day}_{fingerprint}.json",
             "tartalom": to_json(record),
-        }})
+        }
+        saved_mails.append({"json": output})
     return saved_mails

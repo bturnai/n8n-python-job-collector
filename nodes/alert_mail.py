@@ -1,14 +1,19 @@
-"""Node "Ertesito level kimentese" (NoFluffJobs and Indeed job alerts): stores each alert e-mail raw.
+"""„Ertesito level kimentese” node (NoFluffJobs- és Indeed-értesítők): nyersen elmenti a leveleket.
 
-It works like linkedin_mail.py: the IMAP trigger hands over the mail, this node
-turns it into one JSON file in `allasfigyelo/levelek/`. The 21:30 collector reads
-those files and takes the jobs out of them (mail_parse.py). Keeping the raw mail
-means a parser bug can be fixed later and the mail read again.
+Úgy működik, mint a linkedin_mail.py: az IMAP-trigger átadja a levelet, ez a node
+egy JSON-fájlt készít belőle az `allasfigyelo/levelek/` mappába. A 21:30-as gyűjtő
+beolvassa ezeket a fájlokat, és kiveszi belőlük az állásokat (mail_parse.py). A
+nyers levél megőrzése miatt egy feldolgozási hiba később javítható, és a levél
+újraolvasható.
 
-Same mail -> same file name, so a mail delivered twice overwrites its own file.
+Ugyanaz a levél → ugyanaz a fájlnév, így a kétszer kézbesített levél a saját
+fájlját írja felül.
 
-Example output file name: "indeed_2026-11-14_4c1d2e3f.json"
+Egy kimeneti fájlnév például: "indeed_2026-11-14_4c1d2e3f.json"
 """
+
+from datetime import datetime
+
 from common import day_str, js_hash, js_slice, js_str, mail_html, now_local, sender_address, to_json
 
 FINGERPRINT_TEXT_LENGTH = 2000
@@ -18,23 +23,44 @@ TEXT_LIMIT = 60000
 HTML_LIMIT = 60000
 
 
-def source_of(sender):
-    """Which job site sent the alert.
+def source_of(sender: str) -> str:
+    """Megmondja, melyik állásoldal küldte az értesítőt.
 
-    Examples:
-        source_of("notifications@nofluffjobs.com") -> "nofluffjobs"
-        source_of("donotreply@jobalert.indeed.com") -> "indeed"
+    Parameters
+    ----------
+    sender : str
+        A feladó e-mail-címe.
+
+    Returns
+    -------
+    str
+        "nofluffjobs", "indeed", vagy "egyeb" (ezt a feldolgozó kihagyja). Például
+        source_of("notifications@nofluffjobs.com") → "nofluffjobs",
+        source_of("donotreply@jobalert.indeed.com") → "indeed".
     """
     sender = sender.lower()
     if "nofluffjobs" in sender:
         return "nofluffjobs"
     if "indeed" in sender:
         return "indeed"
-    return "egyeb"  # other: the parser skips it
+    return "egyeb"
 
 
-def main(items, now=None):
-    # Date of saving. Only the tests pass `now`, to get a fixed date.
+def main(items: list[dict], now: datetime | None = None) -> list[dict]:
+    """Minden értesítő levélből egy mentendő fájlt készít.
+
+    Parameters
+    ----------
+    items : list[dict]
+        Az IMAP-trigger levelei, n8n-elemekként.
+    now : datetime | None, optional
+        A mentés dátuma; csak a tesztek adják meg, hogy rögzített dátummal fussanak.
+
+    Returns
+    -------
+    list[dict]
+        Levelenként egy elem: filename és tartalom (a levél JSON-szövege).
+    """
     if now is None:
         now = now_local()
     day = day_str(now)
@@ -50,20 +76,24 @@ def main(items, now=None):
         sender = sender_address(mail.get("from"))
         source = source_of(sender)
 
-        fingerprint = js_hash(
-            subject + "|" + received + "|" + js_slice(text, 0, FINGERPRINT_TEXT_LENGTH))
+        text_start = js_slice(text, 0, FINGERPRINT_TEXT_LENGTH)
+        fingerprint = js_hash(subject + "|" + received + "|" + text_start)
 
+        html = mail_html(mail)
         record = {
             "datum": day,
             "forras": source,
-            "erkezett": received,  # received
-            "felado": sender,  # sender
+            # Received.
+            "erkezett": received,
+            # Sender.
+            "felado": sender,
             "targy": subject,
             "szoveg": js_slice(text, 0, TEXT_LIMIT),
-            "html": js_slice(mail_html(mail), 0, HTML_LIMIT),
+            "html": js_slice(html, 0, HTML_LIMIT),
         }
-        saved_mails.append({"json": {
+        output = {
             "filename": f"{source}_{day}_{fingerprint}.json",
             "tartalom": to_json(record),
-        }})
+        }
+        saved_mails.append({"json": output})
     return saved_mails
