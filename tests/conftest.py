@@ -1,3 +1,5 @@
+"""Közös pytest-beállítás: a nodes/ mappa importálhatóvá tétele a tesztekben."""
+
 import pathlib
 import sys
 

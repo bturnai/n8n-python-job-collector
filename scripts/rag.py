@@ -1,18 +1,26 @@
-"""RAG for the scorer: show the model similar postings Bálint has already decided on.
+"""RAG a pontozóhoz: a modell lát néhány hasonló hirdetést, amelyről Bálint már döntött.
 
-What happens, step by step, for one posting to score:
+Egy pontozandó hirdetésnél lépésről lépésre:
 
-  1. Find the most similar postings among the hand-labelled TRAIN postings
-     (scripts/embed.py: every posting is a list of 384 numbers, and similar
-     postings have similar numbers).
-  2. Turn each of them into a short text: title, the start of the description,
-     and Bálint's decision on it.
-  3. Put these texts in front of the posting in the prompt, so the model sees
-     how he decided on similar postings before it decides on the new one.
+  1. Megkeresi a leghasonlóbb hirdetéseket a kézzel címkézett TANÍTÓ hirdetések
+     között (scripts/embed.py: minden hirdetés egy 384 számból álló lista, és a
+     hasonló hirdetések számai is hasonlók).
+  2. Mindegyikből rövid szöveg lesz: cím, a leírás eleje és Bálint döntése.
+  3. Ezek a szövegek a hirdetés elé kerülnek a promptban, így a modell előbb látja,
+     hogyan döntött Bálint a hasonló hirdetéseknél, és csak utána dönt az újról.
 
-Try it on one posting:   python scripts/rag.py <job_id>
-Score with it:           python scripts/llm_score.py score --prompt v5 --rag --run 1 --batch
+Kipróbálás egy hirdetésen:   python scripts/rag.py <job_id>
+Pontozás vele:               python scripts/llm_score.py score --prompt v5 --rag --run 1 --batch
 """
+
+from __future__ import annotations
+
+import sys
+from typing import TYPE_CHECKING
+
+# Only for the type hints: psycopg is not installed in the GitHub test run.
+if TYPE_CHECKING:
+    from psycopg import Connection
 
 # How much of each example's description the model sees. Until 2026-11-13 the
 # collector stored at most 2200 characters, so this was all of it; since then the
@@ -30,34 +38,55 @@ NEAR_DUPLICATE = 0.99
 
 # The first line of the examples block. It tells the model that the examples only
 # show how Bálint decides; the written rules in the system prompt come first.
-HEADER = ("Postings similar in topic that he has already decided on. They show how he "
-          "decides; the rules above still decide, not these examples.")
+HEADER = "Postings similar in topic that he has already decided on. They show how he decides; the rules above still decide, not these examples."
 
 
-def format_example(number, posting, label):
-    """One example as three lines of text.
+def format_example(number: int, posting: dict, label: str) -> str:
+    """Egy példa három sor szövegként.
 
-    Example:
-        format_example(1, {"title": "Junior Data Analyst", "description": "SQL, Power BI"}, "jelentkeznék")
-    returns:
-        Example 1, his decision: jelentkeznék
-        Title: Junior Data Analyst
-        Description: SQL, Power BI
+    Parameters
+    ----------
+    number : int
+        A példa sorszáma.
+    posting : dict
+        A hirdetés (title, description).
+    label : str
+        Bálint döntése a hirdetésről.
+
+    Returns
+    -------
+    str
+        Például format_example(1, {"title": "Junior Data Analyst", "description": "SQL, Power BI"}, "jelentkeznék"):
+
+            Example 1, his decision: jelentkeznék
+            Title: Junior Data Analyst
+            Description: SQL, Power BI
     """
-    description= posting["description"]
-    
+    description = posting["description"]
     if description is None:
-        description =""
-    else: 
-        description= description[:EXAMPLE_CHARS]
-    return f"Example {number}, his decision: {label}" + "\n" + f"Title: {posting["title"]}" +"\n" + f"Description: {description}"
+        description = ""
+    else:
+        description = description[:EXAMPLE_CHARS]
+    first_line = f"Example {number}, his decision: {label}"
+    title_line = f"Title: {posting['title']}"
+    description_line = f"Description: {description}"
+    return first_line + "\n" + title_line + "\n" + description_line
 
 
-def format_examples(examples):
-    """The whole examples block: the header, then the numbered examples.
+def format_examples(examples: list[tuple[dict, str]]) -> str:
+    """A teljes példablokk: a fejléc, utána a sorszámozott példák.
 
-    examples: a list of (posting, label) pairs, the most similar posting first.
-    The parts are separated by an empty line. No examples: no block, just "".
+    A részek között egy üres sor van.
+
+    Parameters
+    ----------
+    examples : list[tuple[dict, str]]
+        (hirdetés, címke) párok, a leghasonlóbb hirdetés elöl.
+
+    Returns
+    -------
+    str
+        A blokk; példák nélkül nincs blokk, csak "".
     """
     if len(examples) == 0:
         return ""
@@ -72,71 +101,108 @@ def format_examples(examples):
     return "\n\n".join(parts)
 
 
-def pick_examples(neighbours, k=K):
-    """Choose which neighbours may be shown to the model.
+def pick_examples(neighbours: list[tuple[str, float]], k: int = K) -> list[str]:
+    """Kiválasztja, mely szomszédokat láthatja a modell.
 
-    neighbours: a list of (job_id, similarity) pairs, the most similar first,
-                for example [("3038067", 0.968), ("3006727", 0.948), ...]
-    k:          keep at most this many.
+    A legalább NEAR_DUPLICATE hasonlóságú szomszéd gyakorlatilag ugyanaz a hirdetés,
+    ezért mindig kimarad: Bálint döntésével együtt megmutatva elárulná a választ. (A
+    valódi adatban az „Irodai feladatok - Diákmunka” kétszer szerepel, a tanító- és a
+    teszthalmazban is, 1,000-es hasonlósággal.) A napi használatban ez szinte semmit
+    nem veszít: a gyűjtő már kiszűri az azonos céggel és címmel újra feladott hirdetéseket.
 
-    A neighbour at or above NEAR_DUPLICATE similarity is practically the same
-    posting, so it is always skipped: showing it with Bálint's decision would give
-    away the answer. (In the real data "Irodai feladatok - Diákmunka" is in the
-    train and the test set twice, with similarity 1.000.) In daily use this loses
-    almost nothing: the collector already drops postings re-posted with the same
-    company and title.
+    Parameters
+    ----------
+    neighbours : list[tuple[str, float]]
+        (job_id, hasonlóság) párok, a leghasonlóbb elöl, például
+        [("3038067", 0.968), ("3006727", 0.948), ...].
+    k : int, optional
+        Legfeljebb ennyit tart meg.
 
-    Returns the kept job_ids, in the same order.
+    Returns
+    -------
+    list[str]
+        A megtartott job_id-k, ugyanabban a sorrendben.
     """
-    ids=[]
+    ids = []
     for job_id, similarity in neighbours:
-        if similarity< NEAR_DUPLICATE:
+        if similarity < NEAR_DUPLICATE:
             ids.append(job_id)
-        
-        if(len(ids)== k):
+        if len(ids) == k:
             break
     return ids
 
 
-def train_candidates(split):
-    """The job_ids the examples may come from: only train postings, sorted.
+def train_candidates(split: dict[str, dict[str, str]]) -> list[str]:
+    """Azok a job_id-k, ahonnan a példák jöhetnek: csak tanító hirdetések, rendezve.
 
-    A test posting shown with his label would give away the answer (the same leak
-    as the 96% in the thesis).
+    Egy teszthirdetés a címkéjével együtt elárulná a választ (ugyanaz a szivárgás,
+    mint a szakdolgozat 96%-a).
+
+    Parameters
+    ----------
+    split : dict[str, dict[str, str]]
+        Az eval/split.csv sorai job_id szerint.
+
+    Returns
+    -------
+    list[str]
+        A tanító hirdetések job_id-i, rendezve.
     """
-    ids=[]
+    ids = []
     for job_id, row in split.items():
-        if row["split"]=="train":
+        if row["split"] == "train":
             ids.append(job_id)
     ids.sort()
     return ids
 
 
-def labelled_candidates(split):
-    """Every hand-labelled job_id, sorted: the example pool of the leave-one-out eval
-    and of daily use, where all his decisions may serve as examples.
+def labelled_candidates(split: dict[str, dict[str, str]]) -> list[str]:
+    """Minden címkézett job_id, rendezve: a leave-one-out kiértékelés és a napi használat példakészlete.
 
-    The posting being scored is never its own example: nearest() leaves it out, and
-    pick_examples() drops near-duplicates (a re-post of the same posting).
+    Itt az összes döntése lehet példa. A pontozott hirdetés sosem a saját példája:
+    a nearest() kihagyja, a pick_examples() pedig kiszűri a majdnem-duplikátumokat
+    (ugyanannak a hirdetésnek az újrafeladását).
+
+    Parameters
+    ----------
+    split : dict[str, dict[str, str]]
+        Az eval/split.csv sorai job_id szerint.
+
+    Returns
+    -------
+    list[str]
+        Az összes címkézett job_id, rendezve.
     """
-    ids = []
-    for job_id in split:
-        ids.append(job_id)
+    # list() of a dict gives its keys.
+    ids = list(split)
     ids.sort()
     return ids
 
 
-def examples_for(conn, job_id, split, pool="train", embedding="text"):
-    """The examples block for one posting, ready to put into the prompt.
+def examples_for(conn: Connection, job_id: str, split: dict[str, dict[str, str]], pool: str = "train", embedding: str = "text") -> str:
+    """Egy hirdetés példablokkja, készen a promptba.
 
-    conn:  the database connection
-    split: the rows of eval/split.csv, by job_id, for example
-           {"3038067": {"label": "talán", "split": "train"}, ...}
-    pool:  "train" - examples only from the train set (the train/test eval)
-           "all"   - examples from every labelled posting (leave-one-out, daily use)
-    embedding: how "similar" is measured. "text" - embeddings of the whole posting text;
-           "profile" - embeddings of the Claude profiles (scripts/posting_profile.py).
-           Only the choice of neighbours changes; the examples shown are the same kind.
+    Parameters
+    ----------
+    conn : Connection
+        Az adatbázis-kapcsolat.
+    job_id : str
+        A pontozandó hirdetés.
+    split : dict[str, dict[str, str]]
+        Az eval/split.csv sorai job_id szerint, például
+        {"3038067": {"label": "talán", "split": "train"}, ...}.
+    pool : str, optional
+        "train": példák csak a tanítóhalmazból (a tanító/teszt kiértékeléshez);
+        "all": példák minden címkézett hirdetésből (leave-one-out, napi használat).
+    embedding : str, optional
+        Mivel mérjük a hasonlóságot. "text": a teljes hirdetésszöveg embeddingjei;
+        "profile": a Claude-profilok embeddingjei (scripts/posting_profile.py).
+        Csak a szomszédok kiválasztása változik; a megmutatott példák ugyanolyanok.
+
+    Returns
+    -------
+    str
+        A példablokk.
     """
     from embed import MODEL, PROFILE_KEY, nearest
     from llm_score import load_postings
@@ -171,20 +237,51 @@ def examples_for(conn, job_id, split, pool="train", embedding="text"):
     return format_examples(examples)
 
 
-def examples_for_all(conn, postings, split, pool="train", embedding="text"):
-    """The examples block for every posting to score, by job_id."""
+def examples_for_all(conn: Connection, postings: list[dict], split: dict[str, dict[str, str]], pool: str = "train", embedding: str = "text") -> dict[str, str]:
+    """Minden pontozandó hirdetés példablokkja.
+
+    Parameters
+    ----------
+    conn : Connection
+        Az adatbázis-kapcsolat.
+    postings : list[dict]
+        A pontozandó hirdetések.
+    split : dict[str, dict[str, str]]
+        Az eval/split.csv sorai job_id szerint.
+    pool : str, optional
+        "train" vagy "all", mint az examples_for()-nál.
+    embedding : str, optional
+        "text" vagy "profile", mint az examples_for()-nál.
+
+    Returns
+    -------
+    dict[str, str]
+        job_id → példablokk.
+    """
     blocks = {}
     for posting in postings:
-        blocks[posting["id"]] = examples_for(conn, posting["id"], split, pool, embedding)
+        job_id = posting["id"]
+        blocks[job_id] = examples_for(conn, job_id, split, pool, embedding)
     return blocks
 
 
-def main(argv):
-    """Show the examples block for one posting:  python scripts/rag.py <job_id>"""
+def main(argv: list[str]) -> int:
+    """Kiírja egy hirdetés példablokkját:  python scripts/rag.py <job_id>
+
+    Parameters
+    ----------
+    argv : list[str]
+        A parancssori argumentumok; az első a job_id.
+
+    Returns
+    -------
+    int
+        A kilépési kód: 0 siker, 2 hiányzó job_id.
+    """
     from llm_score import connect, read_split
 
     if len(argv) == 0:
-        print(main.__doc__)
+        print("Usage: python scripts/rag.py <job_id>")
         return 2
     job_id = argv[0]
     with connect() as conn:
@@ -193,5 +290,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    import sys
     sys.exit(main(sys.argv[1:]))

@@ -18,3 +18,5 @@ testpaths = ["tests"]
 # scripts/sync.py turns each node's "from common import" line into a comment,
 # so that import must stay on one line; isort-style sorting would wrap it.
 "nodes/*.py" = ["I001"]
+# Long lines are not wrapped in this project, so this test's long common import stays on one line too.
+"tests/test_nodes.py" = ["I001"]

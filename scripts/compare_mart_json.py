@@ -1,56 +1,124 @@
-"""Parity check while the evening review moves from the JSON file to the mart.
+"""Egyezésvizsgálat, amíg az esti átnézés a JSON-fájlról a martra áll át.
 
-Applies the mart's relevance rule independently in Python to one day's JSON file
-and compares the result with marts.mart_relevant_postings for that day. The rule
-(dbt/models/marts): fully remote, or any work mode in the Budapest area.
+Egy nap JSON-fájljára Pythonban, külön alkalmazza a mart relevanciaszabályát, és
+az eredményt összeveti az aznapi marts.mart_relevant_postings táblával. A szabály
+(dbt/models/marts): teljesen remote, vagy bármilyen munkavégzés Budapest környékén.
 
-Usage:
-  python scripts/compare_mart_json.py DATE DATA_DIR      e.g. 2026-10-29 ../allasfigyelo
-Exit code 0 when the two sets match, 1 when they differ.
+Használat:
+  python scripts/compare_mart_json.py DÁTUM ADATMAPPA      pl. 2026-10-29 ../allasfigyelo
+Kilépési kód: 0, ha a két halmaz egyezik, 1, ha eltér.
 """
+
 import json
 import os
 import pathlib
 import sys
 
-WORK_MODES = {"Tavmunka/Remote": "remote", "Hibrid/Home office": "hybrid",
-              "Barmilyen (helyszini is)": "any"}
+WORK_MODES = {
+    "Tavmunka/Remote": "remote",
+    "Hibrid/Home office": "hybrid",
+    "Barmilyen (helyszini is)": "any",
+}
 
 
-def is_relevant(job):
-    """The mart's rule, written again from the JSON fields."""
-    location = (job.get("location") or "").lower()
+def is_relevant(job: dict) -> bool:
+    """A mart szabálya, újra megírva a JSON mezőiből.
+
+    Parameters
+    ----------
+    job : dict
+        Egy állás a napi JSON-fájlból.
+
+    Returns
+    -------
+    bool
+        True, ha az állás teljesen remote, vagy Budapest környéki.
+    """
+    location = job.get("location") or ""
+    location = location.lower()
     budapest_area = "budapest" in location or location.startswith("pest megye")
-    return WORK_MODES.get(job.get("placeLabel")) == "remote" or budapest_area
+    work_mode = WORK_MODES.get(job.get("placeLabel"))
+    return work_mode == "remote" or budapest_area
 
 
-def json_ids(path):
-    daily = json.loads(path.read_text(encoding="utf-8"))
-    return {job["id"] for job in daily["allasok"] if is_relevant(job)}
+def json_ids(path: pathlib.Path) -> set[str]:
+    """A napi JSON-fájl releváns állásainak azonosítói.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        Az allasok_<nap>.json fájl.
+
+    Returns
+    -------
+    set[str]
+        A releváns állások azonosítói.
+    """
+    text = path.read_text(encoding="utf-8")
+    daily = json.loads(text)
+    ids = set()
+    for job in daily["allasok"]:
+        if is_relevant(job):
+            ids.add(job["id"])
+    return ids
 
 
-def mart_ids(day):
+def mart_ids(day: str) -> set[str]:
+    """A mart adott napi releváns állásainak azonosítói.
+
+    Parameters
+    ----------
+    day : str
+        A nap, például "2026-10-29".
+
+    Returns
+    -------
+    set[str]
+        A marts.mart_relevant_postings azonosítói arra a napra.
+    """
+    # Imported here, not at the top: the GitHub test run installs only pytest.
     import psycopg
 
-    with psycopg.connect(os.environ.get("DATABASE_URL", "dbname=jobs")) as conn:
-        rows = conn.execute("select job_id from marts.mart_relevant_postings "
-                            "where collected_on = %s", (day,)).fetchall()
-    return {job_id for (job_id,) in rows}
+    database_url = os.environ.get("DATABASE_URL", "dbname=jobs")
+    with psycopg.connect(database_url) as conn:
+        rows = conn.execute("select job_id from marts.mart_relevant_postings where collected_on = %s", (day,)).fetchall()
+    ids = set()
+    for (job_id,) in rows:
+        ids.add(job_id)
+    return ids
 
 
-def main(day, data_dir):
-    path = pathlib.Path(data_dir) / f"allasok_{day}.json"
+def main(day: str, data_dir: str) -> int:
+    """Összeveti egy nap JSON-fájlját a marttal, és kiírja az eltéréseket.
+
+    Parameters
+    ----------
+    day : str
+        A nap, például "2026-10-29".
+    data_dir : str
+        A napi fájlok mappája.
+
+    Returns
+    -------
+    int
+        0, ha a két halmaz egyezik; 1, ha eltér, vagy nincs JSON-fájl.
+    """
+    folder = pathlib.Path(data_dir)
+    path = folder / f"allasok_{day}.json"
     if not path.exists():
         print(f"{day}: no JSON file")
         return 1
-    from_json, from_mart = json_ids(path), mart_ids(day)
+    from_json = json_ids(path)
+    from_mart = mart_ids(day)
     if from_json == from_mart:
         print(f"{day}: match, {len(from_mart)} relevant postings in both")
         return 0
     print(f"{day}: DIFFERENCE, JSON {len(from_json)} vs mart {len(from_mart)}")
-    for job_id in sorted(from_json - from_mart):
+    only_in_json = from_json - from_mart
+    for job_id in sorted(only_in_json):
         print(f"  only in JSON: {job_id}")
-    for job_id in sorted(from_mart - from_json):
+    only_in_mart = from_mart - from_json
+    for job_id in sorted(only_in_mart):
         print(f"  only in mart: {job_id}")
     return 1
 
@@ -58,4 +126,5 @@ def main(day, data_dir):
 if __name__ == "__main__":
     if len(sys.argv) != 3:
         sys.exit(__doc__)
-    sys.exit(main(sys.argv[1], sys.argv[2]))
+    exit_code = main(sys.argv[1], sys.argv[2])
+    sys.exit(exit_code)

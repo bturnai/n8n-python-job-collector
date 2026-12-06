@@ -1,21 +1,24 @@
-"""Score hand-labelled postings with Claude and store the verdicts in raw.llm_scores.
+"""Claude-dal pontozza a kézzel címkézett hirdetéseket, és a raw.llm_scores táblába menti a döntéseket.
 
-What it does:
-  split  - divides Bálint's hand-labelled postings into a train set (to tune the
-           prompt on) and a test set (scored once, at the end). Run once.
-  score  - sends postings to Claude with the scoring prompt and stores each answer
-           (decision, score, pros, cons, missing) in PostgreSQL.
-  score-new - the daily run: scores the newest day's postings (marts.mart_new_postings)
-           with the plain v7 prompt and writes llm_pontok_<day>.json for the evening review.
+Mit csinál:
+  split  - Bálint kézzel címkézett hirdetéseit tanítóhalmazra (ezen hangoljuk a
+           promptot) és teszthalmazra (a végén egyszer pontozzuk) osztja. Egyszer kell futtatni.
+  score  - elküldi a hirdetéseket Claude-nak a pontozó prompttal, és minden választ
+           (döntés, pont, mellette, ellene, hiányzik) elment a PostgreSQL-be.
+  score-new - a napi futás: a legújabb nap hirdetéseit (marts.mart_new_postings)
+           pontozza a sima v7 prompttal, és megírja az llm_pontok_<nap>.json fájlt az esti átnézéshez.
 
-    python scripts/llm_score.py split                                   # once
+    python scripts/llm_score.py split                                   # egyszer
     python scripts/llm_score.py score --model claude-haiku-5-5 --limit 10
-    python scripts/llm_score.py score --prompt v5 --run 2 --batch       # repeat a run
-    python scripts/llm_score.py score --prompt v5 --rag --batch         # with RAG examples
-    python scripts/llm_score.py score-new --out ../allasfigyelo         # every evening
+    python scripts/llm_score.py score --prompt v5 --run 2 --batch       # egy futás megismétlése
+    python scripts/llm_score.py score --prompt v5 --rag --batch         # RAG-példákkal
+    python scripts/llm_score.py score-new --out ../allasfigyelo         # minden este
 
-The comparison with the hand labels is in scripts/llm_eval.py.
+A kézi címkékkel való összevetés a scripts/llm_eval.py-ban van.
 """
+
+from __future__ import annotations
+
 import argparse
 import csv
 import hashlib
@@ -23,17 +26,28 @@ import json
 import os
 import pathlib
 import random
-import re
 import sys
 import time
+from typing import TYPE_CHECKING
+
+# Only for the type hints: psycopg and anthropic are not installed in the GitHub test run.
+if TYPE_CHECKING:
+    import anthropic
+    from psycopg import Connection
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-EVAL_DIR = ROOT / "eval"                   # local only: the labels are personal data
-LABELS_FILE = EVAL_DIR / "labels.xlsx"     # Bálint's hand labels
-SPLIT_FILE = EVAL_DIR / "split.csv"        # which posting is train and which is test
-PROFILE_FILE = EVAL_DIR / "profile.md"     # his profile, built from his CVs
-ENV_FILE = ROOT / "anthropic.env"          # the API key (git-ignored)
-PROMPTS_DIR = ROOT / "prompts"             # the scoring rules, one file per version
+# Local only: the labels are personal data.
+EVAL_DIR = ROOT / "eval"
+# Bálint's hand labels.
+LABELS_FILE = EVAL_DIR / "labels.xlsx"
+# Which posting is train and which is test.
+SPLIT_FILE = EVAL_DIR / "split.csv"
+# His profile, built from his CVs.
+PROFILE_FILE = EVAL_DIR / "profile.md"
+# The API key (git-ignored).
+ENV_FILE = ROOT / "anthropic.env"
+# The scoring rules, one file per version.
+PROMPTS_DIR = ROOT / "prompts"
 
 # The three answers the model may give.
 DECISIONS = ["jelentkeznék", "talán", "nem"]
@@ -52,73 +66,113 @@ DEFAULT_PROMPT = "v7"
 SCHEMA = {
     "type": "object",
     "properties": {
-        "pros": {"type": "array", "items": {"type": "string"}},      # reasons for
-        "cons": {"type": "array", "items": {"type": "string"}},      # reasons against
-        "missing": {"type": "array", "items": {"type": "string"}},   # requirements he lacks
-        "decision": {"type": "string", "enum": DECISIONS},           # only these three values
-        "score": {"type": "integer"},                                # fit, 1-10
+        # Reasons for.
+        "pros": {"type": "array", "items": {"type": "string"}},
+        # Reasons against.
+        "cons": {"type": "array", "items": {"type": "string"}},
+        # Requirements he lacks.
+        "missing": {"type": "array", "items": {"type": "string"}},
+        # Only these three values.
+        "decision": {"type": "string", "enum": DECISIONS},
+        # Fit, 1-10.
+        "score": {"type": "integer"},
     },
     "required": ["pros", "cons", "missing", "decision", "score"],
     "additionalProperties": False,
 }
 
+SAVE = """insert into raw.llm_scores (job_id, model, prompt_version, effort, run, decision, score,
+                                       pros, cons, missing, input_tokens, output_tokens, batch_id)
+           values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+           on conflict (job_id, model, prompt_version, effort, run) do update set
+               decision = excluded.decision, score = excluded.score, pros = excluded.pros,
+               cons = excluded.cons, missing = excluded.missing,
+               input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens,
+               batch_id = excluded.batch_id, scored_at = now()"""
+
+DAILY_SCORES = """select job_id, decision, score, missing from raw.llm_scores
+                       where model = %s and prompt_version = %s and effort = %s and run = %s
+                         and job_id = any(%s)"""
+
 
 # --- The train / test split ----------------------------------------------------
 
-def make_split(labels, test_share, seed):
-    """Divide the labelled postings into train and test.
 
-    labels: {job_id: decision}, for example {"3038064": "talán", ...}
-    Returns {job_id: "train" or "test"}.
+def make_split(labels: dict[str, str], test_share: float, seed: int) -> dict[str, str]:
+    """A címkézett hirdetéseket tanító- és teszthalmazra osztja.
 
-    The split is stratified: the same share of each decision goes to test. With a
-    plain random split, the few "jelentkeznék" postings could all end up on one side.
-    The seed makes it reproducible: the same seed always gives the same split.
+    A felosztás rétegzett: minden döntésből ugyanakkora arány kerül a tesztbe. Sima
+    véletlen felosztásnál a kevés „jelentkeznék” hirdetés mind az egyik oldalra kerülhetne.
+    A seed miatt megismételhető: ugyanaz a seed mindig ugyanazt a felosztást adja.
+
+    Parameters
+    ----------
+    labels : dict[str, str]
+        job_id → döntés, például {"3038064": "talán", ...}.
+    test_share : float
+        A teszthalmaz aránya döntésenként.
+    seed : int
+        A véletlengenerátor kezdőértéke.
+
+    Returns
+    -------
+    dict[str, str]
+        job_id → "train" vagy "test".
     """
     rnd = random.Random(seed)
-    
-    split={}
+    split = {}
     for decision in DECISIONS:
-        ids=[]
+        ids = []
         for job_id, label in labels.items():
             if label == decision:
                 ids.append(job_id)
         ids.sort()
         rnd.shuffle(ids)
-        
-        test_edge= round(len(ids) * test_share)
-        
-        count=0
-        for job_id in ids:
-            if (count< test_edge):
+
+        test_edge = round(len(ids) * test_share)
+        # enumerate() gives the position too: 0, 1, 2, ...
+        for position, job_id in enumerate(ids):
+            if position < test_edge:
                 split[job_id] = "test"
             else:
                 split[job_id] = "train"
-            count+=1
-    
     return split
 
 
-def read_labels():
-    """Bálint's hand labels from eval/labels.xlsx: {job_id: decision}."""
+def read_labels() -> dict[str, str]:
+    """Bálint kézi címkéi az eval/labels.xlsx-ből.
+
+    Returns
+    -------
+    dict[str, str]
+        job_id → döntés; a még nem címkézett sorok kimaradnak.
+    """
     from openpyxl import load_workbook
 
     sheet = load_workbook(LABELS_FILE, read_only=True).active
     rows = sheet.iter_rows(values_only=True)
-    header = list(next(rows))                 # the first row holds the column names
+    # The first row holds the column names.
+    header = list(next(rows))
     decision_column = header.index("döntés")
     id_column = header.index("job_id")
 
     labels = {}
     for row in rows:
         decision = row[decision_column]
-        if decision in DECISIONS:             # rows he has not labelled yet are skipped
+        # Rows he has not labelled yet are skipped.
+        if decision in DECISIONS:
             labels[row[id_column]] = decision
     return labels
 
 
-def read_split():
-    """eval/split.csv as {job_id: {"job_id": ..., "label": ..., "split": "train"/"test"}}."""
+def read_split() -> dict[str, dict[str, str]]:
+    """Beolvassa az eval/split.csv-t.
+
+    Returns
+    -------
+    dict[str, dict[str, str]]
+        job_id → {"job_id": ..., "label": ..., "split": "train"/"test"}.
+    """
     split = {}
     with open(SPLIT_FILE, newline="", encoding="utf-8") as f:
         for row in csv.DictReader(f):
@@ -128,156 +182,247 @@ def read_split():
 
 # --- The prompt ------------------------------------------------------------------
 
-def system_prompt(name):
-    """The two parts of the system prompt: the rules (prompts/<name>.txt) and his profile."""
+
+def system_prompt(name: str) -> tuple[str, str]:
+    """A rendszerprompt két része: a szabályok (prompts/<name>.txt) és a profilja.
+
+    Parameters
+    ----------
+    name : str
+        A prompt verziója, pl. "v7".
+
+    Returns
+    -------
+    tuple[str, str]
+        (szabályok, profil); a profilból a " [CONFIRM]" jelölők kikerülnek.
+    """
     rubric = (PROMPTS_DIR / f"{name}.txt").read_text(encoding="utf-8")
-    profile = PROFILE_FILE.read_text(encoding="utf-8").replace(" [CONFIRM]", "")
+    profile_text = PROFILE_FILE.read_text(encoding="utf-8")
+    profile = profile_text.replace(" [CONFIRM]", "")
     return rubric, profile
 
 
-def prompt_version(name, rubric, profile):
-    """A name for the exact prompt, stored next to every score: for example "v5-2d1d54b2".
+def prompt_version(name: str, rubric: str, profile: str) -> str:
+    """A pontos prompt neve, minden pont mellé eltárolva: például "v5-2d1d54b2".
 
-    The 8 characters are a fingerprint (hash) of the text. If even one character
-    changes, the fingerprint changes, so every stored score points to the exact
-    prompt that produced it.
+    A 8 karakter a szöveg ujjlenyomata (hash). Ha akár egy karakter változik, az
+    ujjlenyomat is változik, így minden tárolt pont a pontosan azt adó promptra mutat.
+
+    Parameters
+    ----------
+    name : str
+        A prompt verziója.
+    rubric : str
+        A szabályok szövege.
+    profile : str
+        A profil szövege.
+
+    Returns
+    -------
+    str
+        "<name>-<8 hexadecimális jegy>".
     """
-    text= rubric + profile 
-    version = hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
-    
-    return f"{name}-{version}"
+    text = rubric + profile
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return f"{name}-{digest[:8]}"
 
 
-def posting_message(posting):
-    """The posting as text, one field per line. Empty fields are left out.
+def posting_message(posting: dict) -> str:
+    """A hirdetés szövegként, soronként egy mező; az üres mezők kimaradnak.
 
-    For example:
-        Title: iREMS BI Developer
-        Company: iREMS Hungary Kft.
-        Location: Pest megye
-        Description: ...
+    Parameters
+    ----------
+    posting : dict
+        A hirdetés a load_postings()-ból.
+
+    Returns
+    -------
+    str
+        Például:
+
+            Title: iREMS BI Developer
+            Company: iREMS Hungary Kft.
+            Location: Pest megye
+            Description: ...
     """
-    fields = [("Title", posting["title"]),
-                ("Company", posting["company"]),
-                ("Location", posting["location"]),
-                ("Work mode", posting["place_label"]),
-                ("Salary", posting["salary_info"]),
-                ("Tags", posting["techs"]),
-                ("Description", posting["description"])]
+    fields = [
+        ("Title", posting["title"]),
+        ("Company", posting["company"]),
+        ("Location", posting["location"]),
+        ("Work mode", posting["place_label"]),
+        ("Salary", posting["salary_info"]),
+        ("Tags", posting["techs"]),
+        ("Description", posting["description"]),
+    ]
     lines = []
     for name, value in fields:
-        if value:                              # skips None and ""
+        # Skips None and "".
+        if value:
             lines.append(f"{name}: {value}")
     return "\n".join(lines)
 
 
-def user_message(posting, examples=""):
-    """The user message: the posting to score.
+def user_message(posting: dict, examples: str = "") -> str:
+    """A felhasználói üzenet: a pontozandó hirdetés.
 
-    With RAG, the examples block (scripts/rag.py) comes first, then the posting.
+    RAG-gal előbb a példablokk jön (scripts/rag.py), utána a hirdetés.
+
+    Parameters
+    ----------
+    posting : dict
+        A hirdetés.
+    examples : str, optional
+        A példablokk; "" esetén nincs.
+
+    Returns
+    -------
+    str
+        Az üzenet szövege.
     """
-    if examples=="":
+    if examples == "":
         return posting_message(posting)
-    examples += "\n\n"
-    examples+= "Posting to decide on:\n" 
-    examples+= posting_message(posting)
-    
-    return examples
+    return examples + "\n\n" + "Posting to decide on:\n" + posting_message(posting)
 
 
-def request_params(model, effort, rubric, profile, posting, examples=""):
-    """Everything one API request needs, as a dict."""
-    prompt={"model": model,
-            "max_tokens": 8000,
-            "system": 
-            [
-                {
-                    "type":"text",
-                    "text":rubric
-                },
-                {
-                    "type":"text",
-                    "text":profile,
-                    "cache_control": {"type": "ephemeral"}
-                }
-            ],
-            "messages": 
-            [
-                {
-                    "role": "user",
-                    "content": user_message(posting, examples),
-                }
-            ],
-            "output_config": 
-            {
-                "effort": effort,
-                "format":
-                {
-                    "type": "json_schema", 
-                    "schema": SCHEMA
-                }
-            }
-            }
-    return prompt
+def request_params(model: str, effort: str, rubric: str, profile: str, posting: dict, examples: str = "") -> dict:
+    """Minden, ami egy API-kéréshez kell.
+
+    Parameters
+    ----------
+    model : str
+        A modell neve.
+    effort : str
+        Az effort szint.
+    rubric : str
+        A szabályok szövege.
+    profile : str
+        A profil szövege; ez a rész cache-elődik.
+    posting : dict
+        A pontozandó hirdetés.
+    examples : str, optional
+        A RAG-példablokk.
+
+    Returns
+    -------
+    dict
+        A messages.create() argumentumai.
+    """
+    rules_block = {"type": "text", "text": rubric}
+    profile_block = {"type": "text", "text": profile, "cache_control": {"type": "ephemeral"}}
+    message = {"role": "user", "content": user_message(posting, examples)}
+    output_format = {"type": "json_schema", "schema": SCHEMA}
+    return {
+        "model": model,
+        "max_tokens": 8000,
+        "system": [rules_block, profile_block],
+        "messages": [message],
+        "output_config": {"effort": effort, "format": output_format},
+    }
 
 
+def message_text(message: anthropic.types.Message) -> str:
+    """A modell válaszának szövege.
 
-def message_text(message):
-    """The text of the model's answer.
+    A "end_turn" stop_reason azt jelenti, hogy a modell befejezte a választ. Bármi más
+    (pl. "max_tokens": kifutott a helyből) azt jelenti, hogy a válasz csonka lehet.
 
-    stop_reason "end_turn" means the model finished its answer. Anything else (for
-    example "max_tokens": it ran out of room) means the answer may be cut off.
+    Parameters
+    ----------
+    message : anthropic.types.Message
+        Az API válasza.
+
+    Returns
+    -------
+    str
+        Az első szövegblokk.
+
+    Raises
+    ------
+    ValueError
+        Ha a válasz nem fejeződött be, vagy nincs benne szövegblokk.
     """
     if message.stop_reason != "end_turn":
         raise ValueError(f"stop_reason {message.stop_reason}")
-    
-    for row in message.content:
-
-        if row.type== "text":
-            return row.text
-            
+    for block in message.content:
+        if block.type == "text":
+            return block.text
     raise ValueError("no text block in the answer")
 
 
-def parse_verdict(text):
-    """The model's JSON answer as a dict. Raises ValueError if it breaks the rules.
+def parse_verdict(text: str) -> dict:
+    """A modell JSON-válasza szótárként.
 
-    The API already enforces SCHEMA, but the code checks again: the score range is
-    not in the schema, and a stored wrong value would silently spoil the eval.
+    Az API már kikényszeríti a SCHEMA-t, de a kód újra ellenőriz: a pont tartománya
+    nincs a sémában, és egy eltárolt rossz érték csendben elrontaná a kiértékelést.
+
+    Parameters
+    ----------
+    text : str
+        A válasz szövege.
+
+    Returns
+    -------
+    dict
+        A döntés (pros, cons, missing, decision, score).
+
+    Raises
+    ------
+    ValueError
+        Ha a döntés nem a három érték egyike, vagy a pont nem 1 és 10 közé esik.
     """
-    text=json.loads(text)
-    if text["decision"] not in DECISIONS:
-        raise ValueError(f"{text["decision"]} is not acceptable decision")
-    if text["score"]<1 or text["score"]>10:
-        raise ValueError(f"{text["score"]} outside the acceptable range")
-    
-    return text
+    verdict = json.loads(text)
+    if verdict["decision"] not in DECISIONS:
+        raise ValueError(f"{verdict['decision']} is not acceptable decision")
+    if verdict["score"] < 1 or verdict["score"] > 10:
+        raise ValueError(f"{verdict['score']} outside the acceptable range")
+    return verdict
 
 
 # --- The database ------------------------------------------------------------------
 
-def load_env():
-    """Read the API key from anthropic.env into the environment, without printing it."""
+
+def load_env() -> None:
+    """Beolvassa az API-kulcsot az anthropic.env-ből a környezetbe, kiírás nélkül."""
     for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
         name, separator, value = line.strip().partition("=")
         if separator and name:
             os.environ.setdefault(name, value)
 
 
-def connect():
+def connect() -> Connection:
+    """Kapcsolat a jobs adatbázishoz (vagy a DATABASE_URL-ben megadotthoz).
+
+    Returns
+    -------
+    Connection
+        Nyitott psycopg-kapcsolat.
+    """
     import psycopg
 
-    return psycopg.connect(os.environ.get("DATABASE_URL", "dbname=jobs"))
+    dsn = os.environ.get("DATABASE_URL", "dbname=jobs")
+    return psycopg.connect(dsn)
 
 
-def load_postings(conn, ids):
-    """The postings with these ids, from raw.job_postings, as a list of dicts.
+def load_postings(conn: Connection, ids: list[str]) -> list[dict]:
+    """Az adott azonosítójú hirdetések a raw.job_postings-ból.
 
-    The rows come back in the database's order, not necessarily in the order of ids.
+    A sorok az adatbázis sorrendjében jönnek, nem feltétlenül az ids sorrendjében.
+
+    Parameters
+    ----------
+    conn : Connection
+        Az adatbázis-kapcsolat.
+    ids : list[str]
+        A hirdetések azonosítói.
+
+    Returns
+    -------
+    list[dict]
+        Hirdetésenként egy szótár.
     """
     rows = conn.execute(
         """
-        select 
+        select
             id,
             title,
             company,
@@ -287,78 +432,133 @@ def load_postings(conn, ids):
             techs,
             description
         from
-            raw.job_postings 
-        where 
+            raw.job_postings
+        where
             id = any(%s)
-        """, (list(ids),)).fetchall()
+        """,
+        (list(ids),),
+    ).fetchall()
     keys = ["id", "title", "company", "location", "place_label", "salary_info", "techs", "description"]
     postings = []
     for row in rows:
-        postings.append(dict(zip(keys, row)))   # zip pairs each key with its value
+        # zip pairs each key with its value.
+        postings.append(dict(zip(keys, row)))
     return postings
 
 
-def total_input_tokens(usage):
-    """Every input token of one request, also the ones read from or written to the cache.
+def total_input_tokens(usage: anthropic.types.Usage) -> int:
+    """Egy kérés összes bemeneti tokenje, a cache-ből olvasottakkal és oda írtakkal együtt.
 
-    usage: message.usage. The two cache fields are None when there was no cache.
-    For example: input 200, cache read 800, cache creation None -> 1000
+    Parameters
+    ----------
+    usage : anthropic.types.Usage
+        A message.usage; a két cache-mező None, ha nem volt cache.
+
+    Returns
+    -------
+    int
+        Például input 200, cache read 800, cache creation None → 1000.
     """
-    total=usage.input_tokens
+    total = usage.input_tokens
     if usage.cache_creation_input_tokens is not None:
         total += usage.cache_creation_input_tokens
     if usage.cache_read_input_tokens is not None:
-        total+=usage.cache_read_input_tokens
+        total += usage.cache_read_input_tokens
     return total
 
 
-def save(conn, job_id, model, version, effort, run, verdict, usage, batch_id=None):
-    """Store one verdict in raw.llm_scores.
+def save(conn: Connection, job_id: str, model: str, version: str, effort: str, run: int, verdict: dict, usage: anthropic.types.Usage, batch_id: str | None = None) -> None:
+    """Elment egy döntést a raw.llm_scores táblába.
 
-    One row per (posting, model, prompt version, effort, run). If that row already
-    exists (the same run scored again), it is overwritten, not added a second time:
-    running the same thing twice never creates duplicates.
+    (Hirdetés, modell, promptverzió, effort, futás) kombinációnként egy sor. Ha a sor
+    már létezik (ugyanazt a futást újra pontoztuk), felülíródik, nem kerül be még egyszer:
+    ugyanannak a kétszeri futtatása sosem okoz duplikátumot.
+
+    Parameters
+    ----------
+    conn : Connection
+        Az adatbázis-kapcsolat.
+    job_id : str
+        A hirdetés.
+    model : str
+        A modell neve.
+    version : str
+        A promptverzió (prompt_version() kimenete, esetleg utótaggal).
+    effort : str
+        Az effort szint.
+    run : int
+        A futás sorszáma.
+    verdict : dict
+        A parse_verdict() eredménye.
+    usage : anthropic.types.Usage
+        A tokenhasználat.
+    batch_id : str | None, optional
+        A batch azonosítója, ha batch-ben futott.
     """
     input_tokens = total_input_tokens(usage)
-
-    conn.execute(
-        """insert into raw.llm_scores (job_id, model, prompt_version, effort, run, decision, score,
-                                       pros, cons, missing, input_tokens, output_tokens, batch_id)
-           values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-           on conflict (job_id, model, prompt_version, effort, run) do update set
-               decision = excluded.decision, score = excluded.score, pros = excluded.pros,
-               cons = excluded.cons, missing = excluded.missing,
-               input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens,
-               batch_id = excluded.batch_id, scored_at = now()""",
-        (job_id, model, version, effort, run, verdict["decision"], verdict["score"],
-         json.dumps(verdict["pros"], ensure_ascii=False),
-         json.dumps(verdict["cons"], ensure_ascii=False),
-         json.dumps(verdict["missing"], ensure_ascii=False),
-         input_tokens, usage.output_tokens, batch_id))
+    pros = json.dumps(verdict["pros"], ensure_ascii=False)
+    cons = json.dumps(verdict["cons"], ensure_ascii=False)
+    missing = json.dumps(verdict["missing"], ensure_ascii=False)
+    values = (job_id, model, version, effort, run, verdict["decision"], verdict["score"], pros, cons, missing, input_tokens, usage.output_tokens, batch_id)
+    conn.execute(SAVE, values)
 
 
 # --- Scoring: one by one, or as a batch ------------------------------------------------
 
-def score_sync(client, conn, postings, model, effort, run, rubric, profile, version, examples):
-    """Score the postings one by one: each request waits for its answer. Full price."""
+
+def score_sync(client: anthropic.Anthropic, conn: Connection, postings: list[dict], model: str, effort: str, run: int, rubric: str, profile: str, version: str, examples: dict[str, str]) -> None:
+    """Egyesével pontozza a hirdetéseket: minden kérés megvárja a válaszát. Teljes ár.
+
+    Parameters
+    ----------
+    client : anthropic.Anthropic
+        Az API-kliens.
+    conn : Connection
+        Az adatbázis-kapcsolat.
+    postings : list[dict]
+        A pontozandó hirdetések.
+    model : str
+        A modell neve.
+    effort : str
+        Az effort szint.
+    run : int
+        A futás sorszáma.
+    rubric : str
+        A szabályok szövege.
+    profile : str
+        A profil szövege.
+    version : str
+        A promptverzió, amely alatt a pontok tárolódnak.
+    examples : dict[str, str]
+        job_id → RAG-példablokk; üres szótár RAG nélkül.
+    """
     for posting in postings:
-        params = request_params(model, effort, rubric, profile, posting, examples.get(posting["id"], ""))
-        message = client.messages.create(**params)   # ** passes the dict's items as arguments
+        job_id = posting["id"]
+        params = request_params(model, effort, rubric, profile, posting, examples.get(job_id, ""))
+        # ** passes the dict's items as arguments.
+        message = client.messages.create(**params)
         try:
             verdict = parse_verdict(message_text(message))
         except (ValueError, KeyError) as error:
-            print(f"  {posting['id']}: invalid answer ({error})", file=sys.stderr)
+            print(f"  {job_id}: invalid answer ({error})", file=sys.stderr)
             continue
-        save(conn, posting["id"], model, version, effort, run, verdict, message.usage)
+        save(conn, job_id, model, version, effort, run, verdict, message.usage)
         conn.commit()
-        print(f"  {posting['id']}: {verdict['decision']} {verdict['score']} "
-              f"({message.usage.input_tokens}+{message.usage.output_tokens} tokens)")
+        print(f"  {job_id}: {verdict['decision']} {verdict['score']} ({message.usage.input_tokens}+{message.usage.output_tokens} tokens)")
 
 
-def batch_id_for(job_id):
-    """A request id the Batch API accepts: only letters, digits, _ and -, at most 64 long.
+def batch_id_for(job_id: str) -> str:
+    """Olyan kérésazonosító, amit a Batch API elfogad: csak betű, számjegy, _ és -, legfeljebb 64 hosszú.
 
-    Some job ids have other characters, e.g. "remoteok:1136222" -> "remoteok_1136222".
+    Parameters
+    ----------
+    job_id : str
+        A hirdetés azonosítója.
+
+    Returns
+    -------
+    str
+        Például "remoteok:1136222" → "remoteok_1136222".
     """
     result = ""
     for ch in job_id:
@@ -369,21 +569,45 @@ def batch_id_for(job_id):
     return result[:64]
 
 
-def score_batch(client, conn, postings, model, effort, run, rubric, profile, version, examples):
-    """Score all postings in one batch: half price, but the answers come back later.
+def score_batch(client: anthropic.Anthropic, conn: Connection, postings: list[dict], model: str, effort: str, run: int, rubric: str, profile: str, version: str, examples: dict[str, str]) -> None:
+    """Az összes hirdetést egy batch-ben pontozza: fél ár, de a válaszok később jönnek.
 
-    1. Send every request at once.  2. Wait until the batch has ended.
-    3. Read the results and store them.
+    1. Minden kérést egyszerre elküld.  2. Megvárja, amíg a batch véget ér.
+    3. Kiolvassa és elmenti az eredményeket.
+
+    Parameters
+    ----------
+    client : anthropic.Anthropic
+        Az API-kliens.
+    conn : Connection
+        Az adatbázis-kapcsolat.
+    postings : list[dict]
+        A pontozandó hirdetések.
+    model : str
+        A modell neve.
+    effort : str
+        Az effort szint.
+    run : int
+        A futás sorszáma.
+    rubric : str
+        A szabályok szövege.
+    profile : str
+        A profil szövege.
+    version : str
+        A promptverzió, amely alatt a pontok tárolódnak.
+    examples : dict[str, str]
+        job_id → RAG-példablokk; üres szótár RAG nélkül.
     """
     # Step 1: send every request at once.
     requests = []
     job_id_by_request = {}
     for posting in postings:
-        params = request_params(model, effort, rubric, profile, posting, examples.get(posting["id"], ""))
-        request_id = batch_id_for(posting["id"])
+        job_id = posting["id"]
+        params = request_params(model, effort, rubric, profile, posting, examples.get(job_id, ""))
+        request_id = batch_id_for(job_id)
         # One batch request: its id and the same params a direct call would get.
         requests.append({"custom_id": request_id, "params": params})
-        job_id_by_request[request_id] = posting["id"]
+        job_id_by_request[request_id] = job_id
     batch = client.messages.batches.create(requests=requests)
     print(f"batch {batch.id} submitted; polling every 60 s", flush=True)
 
@@ -394,7 +618,8 @@ def score_batch(client, conn, postings, model, effort, run, rubric, profile, ver
     # Step 3: the results, in any order; the request id says which posting each is.
     for result in client.messages.batches.results(batch.id):
         job_id = job_id_by_request[result.custom_id]
-        if result.result.type != "succeeded":   # errored, canceled or expired: not billed
+        # Errored, canceled or expired: not billed.
+        if result.result.type != "succeeded":
             print(f"  {job_id}: {result.result.type}", file=sys.stderr)
             continue
         message = result.result.message
@@ -409,8 +634,15 @@ def score_batch(client, conn, postings, model, effort, run, rubric, profile, ver
 
 # --- The two commands ----------------------------------------------------------------
 
-def cmd_split(args):
-    """python scripts/llm_score.py split: write eval/split.csv once."""
+
+def cmd_split(args: argparse.Namespace) -> None:
+    """python scripts/llm_score.py split: egyszer megírja az eval/split.csv-t.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        A parancssori argumentumok (seed, force).
+    """
     if SPLIT_FILE.exists() and not args.force:
         sys.exit(f"{SPLIT_FILE.name} already exists; the split is fixed (use --force to redo it)")
     labels = read_labels()
@@ -428,23 +660,37 @@ def cmd_split(args):
             counts[decision] = 0
         for job_id, side in split.items():
             if side == part:
-                counts[labels[job_id]] = counts[labels[job_id]] + 1
+                label = labels[job_id]
+                counts[label] = counts[label] + 1
         print(part, counts)
 
 
 # A made-up answer in the shape of SCHEMA, so --dry-run can show the reading step too.
-SAMPLE_ANSWER = ('{"pros": ["Power BI, SQL"], "cons": ["Pest megye, nem Budapest"], '
-                 '"missing": ["iREMS"], "decision": "talán", "score": 5}')
+SAMPLE_ANSWER = '{"pros": ["Power BI, SQL"], "cons": ["Pest megye, nem Budapest"], "missing": ["iREMS"], "decision": "talán", "score": 5}'
 
 
-def show_requests(postings, args, rubric, profile, examples):
-    """--dry-run: print what would be sent, without calling the API (no cost, nothing stored)."""
+def show_requests(postings: list[dict], args: argparse.Namespace, rubric: str, profile: str, examples: dict[str, str]) -> None:
+    """--dry-run: kiírja, mi menne el, API-hívás nélkül (nincs költség, nem tárol semmit).
+
+    Parameters
+    ----------
+    postings : list[dict]
+        A pontozandó hirdetések.
+    args : argparse.Namespace
+        A parancssori argumentumok (model, effort).
+    rubric : str
+        A szabályok szövege.
+    profile : str
+        A profil szövege.
+    examples : dict[str, str]
+        job_id → RAG-példablokk.
+    """
     for posting in postings:
-        params = request_params(args.model, args.effort, rubric, profile, posting,
-                                examples.get(posting["id"], ""))
+        params = request_params(args.model, args.effort, rubric, profile, posting, examples.get(posting["id"], ""))
+        rules_length = len(params["system"][0]["text"])
+        profile_length = len(params["system"][1]["text"])
         print(f"\n===== {posting['id']}: {posting['title']}")
-        print(f"system: rules {len(params['system'][0]['text'])} characters, "
-              f"profile {len(params['system'][1]['text'])} characters")
+        print(f"system: rules {rules_length} characters, profile {profile_length} characters")
         for message in params["messages"]:
             print(f"--- {message['role']} message ---")
             print(message["content"])
@@ -452,8 +698,41 @@ def show_requests(postings, args, rubric, profile, examples):
     print(parse_verdict(SAMPLE_ANSWER))
 
 
-def cmd_score(args):
-    """python scripts/llm_score.py score: score the train (or test) postings."""
+def rag_version(version: str, pool: str, embedding: str) -> str:
+    """A RAG-futások saját verzióneve, hogy sose írják felül a sima futásokat.
+
+    A sorok kulcsa (job_id, model, prompt_version, effort, run), ezért kell külön név.
+
+    Parameters
+    ----------
+    version : str
+        A prompt verziója, pl. "v5-2d1d54b2".
+    pool : str
+        "train" vagy "all".
+    embedding : str
+        "text" vagy "profile".
+
+    Returns
+    -------
+    str
+        Például "v5-2d1d54b2--rag-all-profile".
+    """
+    version += "--rag"
+    if pool == "all":
+        version += "-all"
+    if embedding == "profile":
+        version += "-profile"
+    return version
+
+
+def cmd_score(args: argparse.Namespace) -> None:
+    """python scripts/llm_score.py score: pontozza a tanító (vagy teszt) hirdetéseket.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        A parancssori argumentumok.
+    """
     import anthropic
 
     load_env()
@@ -465,21 +744,19 @@ def cmd_score(args):
         if args.split == "all" or row["split"] == args.split:
             ids.append(job_id)
     ids.sort()
-    if args.limit:                             # a small random sample, e.g. to try a prompt
-        ids = random.Random(args.seed).sample(ids, min(args.limit, len(ids)))
-    if args.job_id:                            # only this one posting
+    # A small random sample, e.g. to try a prompt.
+    if args.limit:
+        sample_size = min(args.limit, len(ids))
+        ids = random.Random(args.seed).sample(ids, sample_size)
+    # Only this one posting.
+    if args.job_id:
         ids = [args.job_id]
 
     rubric, profile = system_prompt(args.prompt)
-    version = prompt_version(args.prompt, rubric, profile)   # e.g. "v5-2d1d54b2"
+    # e.g. "v5-2d1d54b2"
+    version = prompt_version(args.prompt, rubric, profile)
     if args.rag:
-        # A separate name, so RAG runs never overwrite the plain runs: the rows are keyed
-        # by (job_id, model, prompt_version, effort, run).
-        version += "--rag"
-        if args.pool == "all":
-            version += "-all"                  # e.g. "v5-2d1d54b2--rag-all"
-        if args.embedding == "profile":
-            version += "-profile"              # e.g. "v5-2d1d54b2--rag-all-profile"
+        version = rag_version(version, args.pool, args.embedding)
 
     with connect() as conn:
         postings = load_postings(conn, ids)
@@ -488,21 +765,20 @@ def cmd_score(args):
         examples = {}
         if args.rag:
             import rag
+
             examples = rag.examples_for_all(conn, postings, split, args.pool, args.embedding)
 
-        print(f"{len(postings)} {args.split} postings, {args.model}, effort {args.effort}, "
-              f"{version}, run {args.run}", flush=True)
+        print(f"{len(postings)} {args.split} postings, {args.model}, effort {args.effort}, {version}, run {args.run}", flush=True)
         if args.dry_run:
             show_requests(postings, args, rubric, profile, examples)
             return
 
-        client = anthropic.Anthropic()         # reads the API key from the environment
+        # Reads the API key from the environment.
+        client = anthropic.Anthropic()
         if args.batch:
-            score_batch(client, conn, postings, args.model, args.effort, args.run,
-                        rubric, profile, version, examples)
+            score_batch(client, conn, postings, args.model, args.effort, args.run, rubric, profile, version, examples)
         else:
-            score_sync(client, conn, postings, args.model, args.effort, args.run,
-                       rubric, profile, version, examples)
+            score_sync(client, conn, postings, args.model, args.effort, args.run, rubric, profile, version, examples)
 
 
 # --- The daily run ---------------------------------------------------------------------
@@ -515,11 +791,22 @@ DAILY_EFFORT = "medium"
 DAILY_RUN = 1
 
 
-def not_yet_scored(ids, scored_ids):
-    """The ids that have no daily score yet, in the same order.
+def not_yet_scored(ids: list[str], scored_ids: list[str]) -> list[str]:
+    """Azok az azonosítók, amelyeknek még nincs napi pontja, ugyanabban a sorrendben.
 
-    Example: not_yet_scored(["a", "b", "c"], ["b"]) -> ["a", "c"]
-    If the evening review runs twice, the second run pays for nothing.
+    Ha az esti átnézés kétszer fut, a második futás semmiért nem fizet.
+
+    Parameters
+    ----------
+    ids : list[str]
+        A nap hirdetései.
+    scored_ids : list[str]
+        A már pontozottak.
+
+    Returns
+    -------
+    list[str]
+        Például not_yet_scored(["a", "b", "c"], ["b"]) → ["a", "c"].
     """
     todo = []
     for job_id in ids:
@@ -528,19 +815,32 @@ def not_yet_scored(ids, scored_ids):
     return todo
 
 
-def daily_file(day, version, scores, ids, error=None):
-    """The content of llm_pontok_<day>.json, as a dict.
+def daily_file(day: str, version: str, scores: dict[str, tuple[str, int, list[str]]], ids: list[str], error: str | None = None) -> dict:
+    """Az llm_pontok_<nap>.json tartalma, szótárként.
 
-    scores: {job_id: (decision, score, missing)} from raw.llm_scores
-    ids:    every posting of the day; the ones without a score go to "kihagyva"
-            (skipped: an invalid answer, or the run stopped before them)
-    error:  the error text if the run failed, otherwise None
+    Parameters
+    ----------
+    day : str
+        A nap, ÉÉÉÉ-HH-NN.
+    version : str
+        A promptverzió.
+    scores : dict[str, tuple[str, int, list[str]]]
+        job_id → (döntés, pont, hiányzik) a raw.llm_scores-ból.
+    ids : list[str]
+        A nap összes hirdetése; a pont nélküliek a "kihagyva" listába kerülnek
+        (érvénytelen válasz, vagy a futás előttük leállt).
+    error : str | None, optional
+        A hiba szövege, ha a futás elakadt, különben None.
 
-    Example:
-        {"datum": "2026-11-14", "prompt": "v5-2d1d54b2--daily", "hiba": None,
-         "allasok": [{"id": "3049577", "dontes": "nem", "pont": 3,
-                      "hianyzik": ["3-5 év tapasztalat"]}],
-         "kihagyva": []}
+    Returns
+    -------
+    dict
+        Például:
+
+            {"datum": "2026-11-14", "prompt": "v5-2d1d54b2--daily", "hiba": None,
+             "allasok": [{"id": "3049577", "dontes": "nem", "pont": 3,
+                          "hianyzik": ["3-5 év tapasztalat"]}],
+             "kihagyva": []}
     """
     postings = []
     skipped = []
@@ -553,8 +853,14 @@ def daily_file(day, version, scores, ids, error=None):
     return {"datum": day, "prompt": version, "hiba": error, "allasok": postings, "kihagyva": skipped}
 
 
-def cmd_score_new(args):
-    """python scripts/llm_score.py score-new --out DIR: score the newest day's postings."""
+def cmd_score_new(args: argparse.Namespace) -> None:
+    """python scripts/llm_score.py score-new --out MAPPA: pontozza a legújabb nap hirdetéseit.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        A parancssori argumentumok (out).
+    """
     import anthropic
 
     load_env()
@@ -567,19 +873,15 @@ def cmd_score_new(args):
     with connect() as conn:
         try:
             # Step 1: the newest day's postings (Budapest area or remote).
-            rows = conn.execute(
-                "select job_id, collected_on from marts.mart_new_postings order by job_id").fetchall()
+            rows = conn.execute("select job_id, collected_on from marts.mart_new_postings order by job_id").fetchall()
             for job_id, collected_on in rows:
                 ids.append(job_id)
                 day = str(collected_on)
 
             # Step 2: the ones without a daily score yet.
+            scored_rows = conn.execute(DAILY_SCORES, (DAILY_MODEL, version, DAILY_EFFORT, DAILY_RUN, ids)).fetchall()
             scored_ids = []
-            for row in conn.execute(
-                    """select job_id from raw.llm_scores
-                       where model = %s and prompt_version = %s and effort = %s and run = %s
-                         and job_id = any(%s)""",
-                    (DAILY_MODEL, version, DAILY_EFFORT, DAILY_RUN, ids)).fetchall():
+            for row in scored_rows:
                 scored_ids.append(row[0])
             todo = not_yet_scored(ids, scored_ids)
             print(f"{day}: {len(ids)} new postings, {len(todo)} to score with {version}", flush=True)
@@ -587,9 +889,10 @@ def cmd_score_new(args):
             # Step 3: score them one by one (direct calls: the evening review waits for this).
             if len(todo) > 0:
                 client = anthropic.Anthropic()
-                score_sync(client, conn, load_postings(conn, todo), DAILY_MODEL, DAILY_EFFORT,
-                           DAILY_RUN, rubric, profile, version, {})
-        except Exception as problem:            # an API or database error: note it, go on
+                postings = load_postings(conn, todo)
+                score_sync(client, conn, postings, DAILY_MODEL, DAILY_EFFORT, DAILY_RUN, rubric, profile, version, {})
+        # An API or database error: note it, go on.
+        except Exception as problem:  # noqa: BLE001
             conn.rollback()
             error = f"{type(problem).__name__}: {problem}"
             print(f"scoring stopped: {error}", file=sys.stderr)
@@ -597,11 +900,8 @@ def cmd_score_new(args):
         # Step 4: every daily score of these postings, also the ones from an earlier run.
         scores = {}
         if len(ids) > 0:
-            for job_id, decision, score, missing in conn.execute(
-                    """select job_id, decision, score, missing from raw.llm_scores
-                       where model = %s and prompt_version = %s and effort = %s and run = %s
-                         and job_id = any(%s)""",
-                    (DAILY_MODEL, version, DAILY_EFFORT, DAILY_RUN, ids)).fetchall():
+            score_rows = conn.execute(DAILY_SCORES, (DAILY_MODEL, version, DAILY_EFFORT, DAILY_RUN, ids)).fetchall()
+            for job_id, decision, score, missing in score_rows:
                 scores[job_id] = (decision, score, missing)
 
     # Step 5: the file the evening review reads. Written even after an error, so the
@@ -610,13 +910,15 @@ def cmd_score_new(args):
         day = time.strftime("%Y-%m-%d")
     content = daily_file(day, version, scores, ids, error)
     path = pathlib.Path(args.out) / f"llm_pontok_{day}.json"
-    path.write_text(json.dumps(content, ensure_ascii=False, indent=1), encoding="utf-8")
+    text = json.dumps(content, ensure_ascii=False, indent=1)
+    path.write_text(text, encoding="utf-8")
     print(f"wrote {path.name}: {len(content['allasok'])} scored, {len(content['kihagyva'])} skipped")
     if error:
         sys.exit(1)
 
 
-def main():
+def main() -> None:
+    """Beolvassa a parancssort, és lefuttatja a split, score vagy score-new parancsot."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="cmd", required=True)
 
@@ -634,16 +936,10 @@ def main():
     score_command.add_argument("--seed", type=int, default=42)
     score_command.add_argument("--batch", action="store_true", help="Batch API: half price, slower")
     score_command.add_argument("--job-id", help="score only this posting")
-    score_command.add_argument("--dry-run", action="store_true",
-                               help="print the requests instead of sending them (no cost)")
-    score_command.add_argument("--rag", action="store_true",
-                               help="show the most similar labelled train postings as examples")
-    score_command.add_argument("--pool", default="train", choices=["train", "all"],
-                               help="with --rag: examples from the train set only, or from every "
-                                    "labelled posting except the one scored (leave-one-out)")
-    score_command.add_argument("--embedding", default="text", choices=["text", "profile"],
-                               help="with --rag: find the neighbours by the whole text or by the "
-                                    "Claude profile (scripts/posting_profile.py)")
+    score_command.add_argument("--dry-run", action="store_true", help="print the requests instead of sending them (no cost)")
+    score_command.add_argument("--rag", action="store_true", help="show the most similar labelled train postings as examples")
+    score_command.add_argument("--pool", default="train", choices=["train", "all"], help="with --rag: examples from the train set only, or from every labelled posting except the one scored (leave-one-out)")
+    score_command.add_argument("--embedding", default="text", choices=["text", "profile"], help="with --rag: find the neighbours by the whole text or by the Claude profile (scripts/posting_profile.py)")
 
     new_command = commands.add_parser("score-new")
     new_command.add_argument("--out", required=True, help="folder of the daily files (allasfigyelo)")

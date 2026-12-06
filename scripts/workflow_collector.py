@@ -1,123 +1,288 @@
-"""Generate the n8n workflow of the daily job collector, with the Python nodes.
+"""Legenerálja a napi állásgyűjtő n8n-workflow-ját, a Python node-okkal.
 
-n8n handles triggers, HTTP downloads and file I/O; every transformation is a
-Python Code node built from `nodes/` by `sync.build`. Two n8n features the
-JavaScript version relied on do not exist for Python nodes, so the graph makes
-them explicit:
+Az n8n kezeli a triggereket, a HTTP-letöltéseket és a fájlműveleteket; minden
+átalakítás egy Python Code node, amit a `sync.build` épít a `nodes/` mappából. A
+JavaScript-változat két olyan n8n-funkcióra támaszkodott, ami Python node-oknál nincs,
+ezért a gráf ezeket kifejezetten megépíti:
 
-* `$getWorkflowStaticData` (state kept between runs) -> the de-duplication state
-  lives in `<data-dir>/allapot/latott.json`, read at the start and written at
-  the end of the run.
-* `$('Other node')` (reading another node's output) -> Merge nodes combine each
-  HTTP response with the item that requested it, by position.
+* `$getWorkflowStaticData` (futások közt megőrzött állapot) -> a duplikátumszűrő
+  állapota a `<data-dir>/allapot/latott.json`-ban van, a futás elején beolvasva, a
+  végén kiírva.
+* `$('Másik node')` (egy másik node kimenetének olvasása) -> Merge node-ok kapcsolják
+  össze minden HTTP-választ az őt kérő elemmel, pozíció szerint.
 
-Usage:
-  python scripts/workflow_collector.py --data-dir DIR --out FILE
-      [--id ID] [--name NAME] [--webhook-path PATH] [--no-schedule]
+Használat:
+  python scripts/workflow_collector.py --data-dir MAPPA --out FÁJL
+      [--id ID] [--name NÉV] [--webhook-path ÚTVONAL] [--no-schedule]
 """
+
 import argparse
 import json
 import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import sync  # noqa: E402
+import sync
 
 # An honest client name, not a browser imitation: since 2026-10-31 profession.hu's firewall
 # blocks requests that claim to be Chrome but do not behave like one.
 USER_AGENT = "allasfigyelo/1.0 (+https://github.com/bturnai/n8n-python-job-collector)"
+ACCEPT_LANGUAGE = {"name": "Accept-Language", "value": "hu-HU,hu;q=0.9"}
 
 
-def python_node(name, module, x, y):
-    return {"name": name, "type": "n8n-nodes-base.code", "typeVersion": 2, "position": [x, y],
-            "parameters": {"language": "pythonNative", "pythonCode": sync.build(module)}}
+def python_node(name: str, module: str, x: int, y: int) -> dict:
+    """Egy Python Code node a nodes/<module>.py kódjával.
+
+    Parameters
+    ----------
+    name : str
+        A node neve.
+    module : str
+        A modul neve a nodes/ mappában.
+    x : int
+        A node vízszintes helye a szerkesztőben.
+    y : int
+        A node függőleges helye a szerkesztőben.
+
+    Returns
+    -------
+    dict
+        Az n8n node leírása.
+    """
+    code = sync.build(module)
+    return {
+        "name": name,
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [x, y],
+        "parameters": {"language": "pythonNative", "pythonCode": code},
+    }
 
 
-def http_node(name, x, y, accept_header, interval=None):
+def http_node(name: str, x: int, y: int, accept_header: dict, interval: int | None = None) -> dict:
+    """Egy HTTP Request node, amely a bejövő elem url-jét tölti le szövegként.
+
+    Parameters
+    ----------
+    name : str
+        A node neve.
+    x : int
+        A node vízszintes helye a szerkesztőben.
+    y : int
+        A node függőleges helye a szerkesztőben.
+    accept_header : dict
+        A User-Agent mellé küldött második fejléc.
+    interval : int | None, optional
+        Szünet ezredmásodpercben két kérés között.
+
+    Returns
+    -------
+    dict
+        Az n8n node leírása.
+    """
     batch = {"batchSize": 1}
     if interval:
-        batch["batchInterval"] = interval  # be polite to profession.hu
-    return {"name": name, "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2,
-            "position": [x, y], "onError": "continueRegularOutput",
-            "parameters": {
-                "url": "={{ $json.url }}", "sendHeaders": True,
-                "headerParameters": {"parameters": [{"name": "User-Agent", "value": USER_AGENT},
-                                                    accept_header]},
-                "options": {"batching": {"batch": batch},
-                            "response": {"response": {"responseFormat": "text"}},
-                            "timeout": 30000}}}
+        # Be polite to profession.hu.
+        batch["batchInterval"] = interval
+    headers = [{"name": "User-Agent", "value": USER_AGENT}, accept_header]
+    options = {
+        "batching": {"batch": batch},
+        "response": {"response": {"responseFormat": "text"}},
+        "timeout": 30000,
+    }
+    return {
+        "name": name,
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [x, y],
+        "onError": "continueRegularOutput",
+        "parameters": {
+            "url": "={{ $json.url }}",
+            "sendHeaders": True,
+            "headerParameters": {"parameters": headers},
+            "options": options,
+        },
+    }
 
 
-def merge_node(name, x, y, by_position):
-    params = ({"mode": "combine", "combineBy": "combineByPosition", "options": {}}
-              if by_position else {})  # default mode: append
-    return {"name": name, "type": "n8n-nodes-base.merge", "typeVersion": 3.2,
-            "position": [x, y], "parameters": params}
+def merge_node(name: str, x: int, y: int, by_position: bool) -> dict:
+    """Egy Merge node: pozíció szerint párosít, vagy egymás után fűzi a bemeneteket.
+
+    Parameters
+    ----------
+    name : str
+        A node neve.
+    x : int
+        A node vízszintes helye a szerkesztőben.
+    y : int
+        A node függőleges helye a szerkesztőben.
+    by_position : bool
+        True: pozíció szerinti párosítás; False: az alapértelmezett hozzáfűzés.
+
+    Returns
+    -------
+    dict
+        Az n8n node leírása.
+    """
+    params = {}
+    if by_position:
+        params = {"mode": "combine", "combineBy": "combineByPosition", "options": {}}
+    return {"name": name, "type": "n8n-nodes-base.merge", "typeVersion": 3.2, "position": [x, y], "parameters": params}
 
 
-def to_text_node(name, x, y, field, filename_expr):
-    return {"name": name, "type": "n8n-nodes-base.convertToFile", "typeVersion": 1.1,
-            "position": [x, y], "parameters": {
-                "operation": "toText", "sourceProperty": field,
-                "options": {"encoding": "utf8", "fileName": filename_expr}}}
+def to_text_node(name: str, x: int, y: int, field: str, filename_expr: str) -> dict:
+    """Egy „Convert to File” node, amely egy szövegmezőt fájllá alakít.
+
+    Parameters
+    ----------
+    name : str
+        A node neve.
+    x : int
+        A node vízszintes helye a szerkesztőben.
+    y : int
+        A node függőleges helye a szerkesztőben.
+    field : str
+        A fájlba írandó mező.
+    filename_expr : str
+        A fájlnév vagy az azt adó n8n-kifejezés.
+
+    Returns
+    -------
+    dict
+        Az n8n node leírása.
+    """
+    options = {"encoding": "utf8", "fileName": filename_expr}
+    return {
+        "name": name,
+        "type": "n8n-nodes-base.convertToFile",
+        "typeVersion": 1.1,
+        "position": [x, y],
+        "parameters": {"operation": "toText", "sourceProperty": field, "options": options},
+    }
 
 
-def write_node(name, x, y, path_expr):
-    return {"name": name, "type": "n8n-nodes-base.readWriteFile", "typeVersion": 1.1,
-            "position": [x, y], "parameters": {"operation": "write", "fileName": path_expr,
-                                               "options": {}}}
+def write_node(name: str, x: int, y: int, path_expr: str) -> dict:
+    """Egy „Read/Write Files” node, amely a megadott útvonalra ír.
+
+    Parameters
+    ----------
+    name : str
+        A node neve.
+    x : int
+        A node vízszintes helye a szerkesztőben.
+    y : int
+        A node függőleges helye a szerkesztőben.
+    path_expr : str
+        Az útvonal vagy az azt adó n8n-kifejezés.
+
+    Returns
+    -------
+    dict
+        Az n8n node leírása.
+    """
+    return {
+        "name": name,
+        "type": "n8n-nodes-base.readWriteFile",
+        "typeVersion": 1.1,
+        "position": [x, y],
+        "parameters": {"operation": "write", "fileName": path_expr, "options": {}},
+    }
 
 
-def build_workflow(data_dir, wf_id, name, webhook_path, webhook_id, schedule=True):
+def build_workflow(data_dir: str, wf_id: str, name: str, webhook_path: str, webhook_id: str, schedule: bool = True) -> dict:
+    """Összeállítja a teljes gyűjtő-workflow-t.
+
+    Parameters
+    ----------
+    data_dir : str
+        A napi álláslisták mappája.
+    wf_id : str
+        A workflow azonosítója.
+    name : str
+        A workflow neve.
+    webhook_path : str
+        A kézi indító webhook útvonala.
+    webhook_id : str
+        A webhook azonosítója.
+    schedule : bool, optional
+        Ha True, egy napi 21:30-as időzítő is bekerül.
+
+    Returns
+    -------
+    dict
+        Az n8n workflow leírása.
+    """
     data_dir = data_dir.rstrip("/")
     state_path = f"{data_dir}/allapot/latott.json"
     alert_dir = f"{data_dir}/levelek"
+    # {{{{ and }}}} in an f-string give {{ and }}, the n8n expression brackets.
+    report_path = f"={data_dir}/{{{{ $('Riport osszeallitasa').item.json.filename }}}}"
+    json_path = f"={data_dir}/{{{{ $('Riport osszeallitasa').item.json.jsonFilename }}}}"
     nodes = [
-        {"name": "Kezi inditas", "type": "n8n-nodes-base.manualTrigger", "typeVersion": 1,
-         "position": [-448, 208], "parameters": {}},
-        {"name": "Webhook inditas", "type": "n8n-nodes-base.webhook", "typeVersion": 2,
-         "position": [-448, -224], "webhookId": webhook_id,
-         "parameters": {"path": webhook_path, "options": {}}},
+        {"name": "Kezi inditas", "type": "n8n-nodes-base.manualTrigger", "typeVersion": 1, "position": [-448, 208], "parameters": {}},
+        {
+            "name": "Webhook inditas",
+            "type": "n8n-nodes-base.webhook",
+            "typeVersion": 2,
+            "position": [-448, -224],
+            "webhookId": webhook_id,
+            "parameters": {"path": webhook_path, "options": {}},
+        },
         # De-duplication state
-        {"name": "Latott-lista beolvasasa", "type": "n8n-nodes-base.readWriteFile",
-         "typeVersion": 1.1, "position": [-224, 640],
-         "parameters": {"fileSelector": state_path, "options": {}}},
-        {"name": "Latott-lista JSON", "type": "n8n-nodes-base.extractFromFile", "typeVersion": 1.1,
-         "position": [0, 640], "parameters": {"operation": "fromJson", "options": {}}},
+        {
+            "name": "Latott-lista beolvasasa",
+            "type": "n8n-nodes-base.readWriteFile",
+            "typeVersion": 1.1,
+            "position": [-224, 640],
+            "parameters": {"fileSelector": state_path, "options": {}},
+        },
+        {
+            "name": "Latott-lista JSON",
+            "type": "n8n-nodes-base.extractFromFile",
+            "typeVersion": 1.1,
+            "position": [0, 640],
+            "parameters": {"operation": "fromJson", "options": {}},
+        },
         # profession.hu
         python_node("Keresesi URL-ek", "search_urls", 0, 0),
-        http_node("Talalati oldalak letoltese", 224, 0,
-                  {"name": "Accept-Language", "value": "hu-HU,hu;q=0.9"}, interval=1200),
+        http_node("Talalati oldalak letoltese", 224, 0, ACCEPT_LANGUAGE, interval=1200),
         merge_node("Oldalak + keresesek", 448, 0, by_position=True),
         merge_node("Oldalak + latott-lista", 672, 0, by_position=False),
         python_node("Uj allasok szurese", "filter_new", 896, 0),
-        http_node("Reszletes oldal letoltese", 1120, 0,
-                  {"name": "Accept-Language", "value": "hu-HU,hu;q=0.9"}, interval=1200),
+        http_node("Reszletes oldal letoltese", 1120, 0, ACCEPT_LANGUAGE, interval=1200),
         merge_node("Allas + reszletes oldal", 1344, 0, by_position=True),
         python_node("Hirdetes-szoveg kinyerese", "extract_text", 1568, 0),
         python_node("Duplikatumok kiszurese", "dedupe", 2016, 224),
         merge_node("Riport + latott-lista", 2240, 224, by_position=False),
         python_node("Riport osszeallitasa", "report", 2464, 224),
         to_text_node("Szoveggé alakitas", 2688, 0, "markdown", "={{ $json.filename }}"),
-        write_node("Riport mentese", 2912, 0,
-                   f"={data_dir}/{{{{ $('Riport osszeallitasa').item.json.filename }}}}"),
+        write_node("Riport mentese", 2912, 0, report_path),
         to_text_node("JSON alakitas", 2688, 224, "jsonTartalom", "={{ $json.jsonFilename }}"),
-        write_node("JSON mentese", 2912, 224,
-                   f"={data_dir}/{{{{ $('Riport osszeallitasa').item.json.jsonFilename }}}}"),
+        write_node("JSON mentese", 2912, 224, json_path),
         to_text_node("Latott-lista alakitas", 2688, 448, "latottTartalom", "latott.json"),
         write_node("Latott-lista mentese", 2912, 448, state_path),
         # NoFluffJobs and Indeed alert e-mails, saved by the mail workflow
         # (alert_mail.py). An empty folder must not stop the run: the read node
         # then fails with "No file(s) found" (tested 2026-11-14), so both file
         # nodes go on with an error item, and mail_parse.py skips it.
-        {"name": "Ertesito levelek beolvasasa", "type": "n8n-nodes-base.readWriteFile",
-         "typeVersion": 1.1, "position": [0, 864], "alwaysOutputData": True,
-         "onError": "continueRegularOutput",
-         "parameters": {"fileSelector": f"{alert_dir}/*.json", "options": {}}},
-        {"name": "Ertesito levelek JSON", "type": "n8n-nodes-base.extractFromFile",
-         "typeVersion": 1.1, "position": [224, 864], "alwaysOutputData": True,
-         "onError": "continueRegularOutput",
-         "parameters": {"operation": "fromJson", "options": {}}},
+        {
+            "name": "Ertesito levelek beolvasasa",
+            "type": "n8n-nodes-base.readWriteFile",
+            "typeVersion": 1.1,
+            "position": [0, 864],
+            "alwaysOutputData": True,
+            "onError": "continueRegularOutput",
+            "parameters": {"fileSelector": f"{alert_dir}/*.json", "options": {}},
+        },
+        {
+            "name": "Ertesito levelek JSON",
+            "type": "n8n-nodes-base.extractFromFile",
+            "typeVersion": 1.1,
+            "position": [224, 864],
+            "alwaysOutputData": True,
+            "onError": "continueRegularOutput",
+            "parameters": {"operation": "fromJson", "options": {}},
+        },
         merge_node("Levelek + latott-lista", 672, 864, by_position=False),
         python_node("Ertesito levelek feldolgozasa", "mail_parse", 896, 864),
         merge_node("Profession + levelek", 1792, 0, by_position=False),
@@ -125,15 +290,26 @@ def build_workflow(data_dir, wf_id, name, webhook_path, webhook_id, schedule=Tru
     starts = ["Keresesi URL-ek", "Latott-lista beolvasasa", "Ertesito levelek beolvasasa"]
     triggers = ["Kezi inditas", "Webhook inditas"]
     if schedule:
-        nodes.insert(0, {"name": "Minden nap 21:30", "type": "n8n-nodes-base.scheduleTrigger",
-                         "typeVersion": 1.2, "position": [-448, 0], "parameters": {
-                             "rule": {"interval": [{"field": "days", "triggerAtHour": 21,
-                                                    "triggerAtMinute": 30}]}}})
+        daily_rule = {"interval": [{"field": "days", "triggerAtHour": 21, "triggerAtMinute": 30}]}
+        schedule_trigger = {
+            "name": "Minden nap 21:30",
+            "type": "n8n-nodes-base.scheduleTrigger",
+            "typeVersion": 1.2,
+            "position": [-448, 0],
+            "parameters": {"rule": daily_rule},
+        }
+        nodes.insert(0, schedule_trigger)
         triggers.insert(0, "Minden nap 21:30")
+    # enumerate() gives the position too: 0, 1, 2, ...
     for index, node in enumerate(nodes):
         node["id"] = f"{wf_id[:8]}-{index:04d}"
 
-    links = [(t, s, 0) for t in triggers for s in starts] + [
+    # (source node, target node, target input)
+    links = []
+    for trigger in triggers:
+        for start in starts:
+            links.append((trigger, start, 0))
+    links.extend([
         ("Latott-lista beolvasasa", "Latott-lista JSON", 0),
         ("Keresesi URL-ek", "Talalati oldalak letoltese", 0),
         ("Keresesi URL-ek", "Oldalak + keresesek", 0),
@@ -161,19 +337,32 @@ def build_workflow(data_dir, wf_id, name, webhook_path, webhook_id, schedule=Tru
         ("Hirdetes-szoveg kinyerese", "Profession + levelek", 0),
         ("Ertesito levelek feldolgozasa", "Profession + levelek", 1),
         ("Profession + levelek", "Duplikatumok kiszurese", 0),
-    ]
+    ])
     connections = {}
     for source, target, index in links:
-        outputs = connections.setdefault(source, {"main": [[]]})["main"][0]
+        source_entry = connections.setdefault(source, {"main": [[]]})
+        outputs = source_entry["main"][0]
         outputs.append({"node": target, "type": "main", "index": index})
 
-    return {"id": wf_id, "name": name, "active": False, "nodes": nodes,
-            "connections": connections,
-            # binaryMode: the published workflow has it; without it the pushed version lost it.
-            "settings": {"executionOrder": "v1", "binaryMode": "separate"}}
+    return {
+        "id": wf_id,
+        "name": name,
+        "active": False,
+        "nodes": nodes,
+        "connections": connections,
+        # binaryMode: the published workflow has it; without it the pushed version lost it.
+        "settings": {"executionOrder": "v1", "binaryMode": "separate"},
+    }
 
 
-def main(argv):
+def main(argv: list[str]) -> None:
+    """Megírja a workflow JSON-fájlját.
+
+    Parameters
+    ----------
+    argv : list[str]
+        A parancssori argumentumok.
+    """
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-dir", required=True, help="folder of the daily job lists")
     parser.add_argument("--out", required=True)
@@ -183,9 +372,10 @@ def main(argv):
     parser.add_argument("--webhook-id", default="a11a5f19-0000-4000-8000-000000000001")
     parser.add_argument("--no-schedule", action="store_true")
     args = parser.parse_args(argv)
-    workflow = build_workflow(args.data_dir, args.id, args.name, args.webhook_path,
-                              args.webhook_id, schedule=not args.no_schedule)
-    pathlib.Path(args.out).write_text(json.dumps([workflow], ensure_ascii=False, indent=1))
+    schedule = not args.no_schedule
+    workflow = build_workflow(args.data_dir, args.id, args.name, args.webhook_path, args.webhook_id, schedule=schedule)
+    text = json.dumps([workflow], ensure_ascii=False, indent=1)
+    pathlib.Path(args.out).write_text(text)
     print(f"{args.out}: {len(workflow['nodes'])} nodes")
 
 

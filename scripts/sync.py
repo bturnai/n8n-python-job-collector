@@ -1,19 +1,20 @@
-"""Build the n8n Code-node source from `nodes/` and check it against the sandbox.
+"""Legenerálja az n8n Code node-ok forráskódját a `nodes/` mappából, és ellenőrzi a sandboxban.
 
-A Python Code node in n8n cannot import other files, so each node's code is
-generated: `nodes/common.py`, then the node module (its `from common import`
-line kept as a comment), then the entry call. Section markers show in the n8n
-editor where each part comes from.
+Egy n8n-es Python Code node nem tud más fájlt importálni, ezért minden node kódja
+generált: előbb a `nodes/common.py`, aztán a node modulja (a `from common import`
+sora kommentként megmarad), végül a belépési hívás. Szakaszjelölők mutatják az
+n8n-szerkesztőben, melyik rész honnan jön.
 
-Usage:
-  python scripts/sync.py build <module>    print the code of one node
-  python scripts/sync.py check             validate every node in the runner sandbox,
-                                           then run it there on a sample input
-  python scripts/sync.py push <workflow-id> [--from FILE]
-      put the current code into the PUBLISHED version of a workflow and publish it.
-      --from: use the nodes and connections of a generated workflow file instead
-      (scripts/workflow_collector.py, scripts/workflow_mail.py). Restart n8n afterwards.
+Használat:
+  python scripts/sync.py build <module>    kiírja egy node kódját
+  python scripts/sync.py check             minden node-ot ellenőriz a runner sandboxában,
+                                           aztán le is futtatja ott egy mintabemenettel
+  python scripts/sync.py push <workflow-id> [--from FÁJL]
+      a jelenlegi kódot beteszi egy workflow PUBLIKÁLT változatába, és publikálja.
+      --from: egy generált workflow-fájl node-jait és kapcsolatait használja helyette
+      (scripts/workflow_collector.py, scripts/workflow_mail.py). Utána indítsd újra az n8n-t.
 """
+
 import ast
 import json
 import pathlib
@@ -51,25 +52,61 @@ ENTRY_MARK = "# ===== entry ====="
 INLINED = "# [inlined] "
 
 
-def build(module):
+def build(module: str) -> str:
+    """Összerakja egy node teljes kódját: common.py, a modul, a belépési hívás.
+
+    Parameters
+    ----------
+    module : str
+        A modul neve a nodes/ mappában.
+
+    Returns
+    -------
+    str
+        A Code node kódja.
+
+    Raises
+    ------
+    SystemExit
+        Ha a `from common import` sor több sorba van tördelve: kommentté alakítva a folytatósorai kódként maradnának.
+    """
+    module_text = (NODES_DIR / f"{module}.py").read_text()
     lines = []
-    for line in (NODES_DIR / f"{module}.py").read_text().splitlines():
+    for line in module_text.splitlines():
         if line.startswith("from common import"):
             if line.rstrip().endswith("("):
                 raise SystemExit(f"{module}.py: keep the common import on one line")
             line = INLINED + line
         lines.append(line)
-    return "\n".join([
-        COMMON_MARK, (NODES_DIR / "common.py").read_text().rstrip(), "",
-        NODE_MARK.format(module=module), "\n".join(lines).rstrip(), "",
-        ENTRY_MARK, "return main(_items)", "",
-    ])
+    common = (NODES_DIR / "common.py").read_text().rstrip()
+    module_code = "\n".join(lines).rstrip()
+    parts = [
+        COMMON_MARK,
+        common,
+        "",
+        NODE_MARK.format(module=module),
+        module_code,
+        "",
+        ENTRY_MARK,
+        "return main(_items)",
+        "",
+    ]
+    return "\n".join(parts)
 
 
-def stdlib_allow():
+def stdlib_allow() -> str:
+    """A sandboxban engedélyezett standard modulok listája a runner beállításaiból.
+
+    Returns
+    -------
+    str
+        Vesszővel elválasztott modulnevek.
+    """
     config = json.loads(RUNNER_CONFIG.read_text())
-    python = next(r for r in config["task-runners"] if r["runner-type"] == "python")
-    return python["env-overrides"]["N8N_RUNNERS_STDLIB_ALLOW"]
+    for runner in config["task-runners"]:
+        if runner["runner-type"] == "python":
+            return runner["env-overrides"]["N8N_RUNNERS_STDLIB_ALLOW"]
+    raise SystemExit(f"no python runner in {RUNNER_CONFIG}")
 
 
 VALIDATOR = r"""
@@ -103,14 +140,28 @@ DENIED_BUILTINS = {
 }
 
 
-def runtime_violations(module, code):
+def runtime_violations(module: str, code: str) -> list[str]:
+    """Azok a hibák, amelyek csak futáskor jönnének elő: osztálydefiníció és tiltott builtin.
+
+    Parameters
+    ----------
+    module : str
+        A modul neve (a hibaüzenethez).
+    code : str
+        A node teljes kódja.
+
+    Returns
+    -------
+    list[str]
+        Hibánként egy "FAIL <modul> - ..." sor; üres, ha nincs hiba.
+    """
     found = []
     for node in ast.walk(ast.parse(code)):
         if isinstance(node, ast.ClassDef):
-            found.append(f"line {node.lineno}: class definitions fail at run time")
+            found.append(f"FAIL {module} - line {node.lineno}: class definitions fail at run time")
         elif isinstance(node, ast.Name) and node.id in DENIED_BUILTINS:
-            found.append(f"line {node.lineno}: builtin '{node.id}' is removed in the sandbox")
-    return [f"FAIL {module} - {msg}" for msg in found]
+            found.append(f"FAIL {module} - line {node.lineno}: builtin '{node.id}' is removed in the sandbox")
+    return found
 
 
 # Runs one node the way the runner does (task_executor._all_items): a fresh
@@ -162,15 +213,46 @@ SAMPLES = {
 }
 
 
-def run_in_sandbox(module, code):
-    result = subprocess.run(
-        ["docker", "exec", "-i", CONTAINER, "/opt/runners/task-runner-python/.venv/bin/python",
-         "-c", EXECUTOR, stdlib_allow()],
-        input=json.dumps({"code": code, "items": SAMPLES[module]}), capture_output=True, text=True,
-    )
+def run_in_container(script: str, stdin_text: str) -> subprocess.CompletedProcess:
+    """Lefuttat egy Python-szkriptet a runner-konténerben, a sandbox modullistájával.
+
+    Parameters
+    ----------
+    script : str
+        A futtatandó kód (VALIDATOR vagy EXECUTOR).
+    stdin_text : str
+        A szkript standard bemenete.
+
+    Returns
+    -------
+    subprocess.CompletedProcess
+        A futás eredménye (stdout, stderr, returncode).
+    """
+    command = ["docker", "exec", "-i", CONTAINER, "/opt/runners/task-runner-python/.venv/bin/python", "-c", script, stdlib_allow()]
+    return subprocess.run(command, input=stdin_text, capture_output=True, text=True, check=False)
+
+
+def run_in_sandbox(module: str, code: str) -> str | None:
+    """Lefuttat egy node-ot a sandboxban a SAMPLES-beli mintabemenetével.
+
+    Parameters
+    ----------
+    module : str
+        A modul neve.
+    code : str
+        A node teljes kódja.
+
+    Returns
+    -------
+    str | None
+        A hiba leírása, vagy None, ha a node nem üres listát adott vissza.
+    """
+    payload = json.dumps({"code": code, "items": SAMPLES[module]})
+    result = run_in_container(EXECUTOR, payload)
     lines = result.stdout.strip().splitlines()
     if not lines:
-        return f"no output ({result.stderr.strip()[-300:]})"
+        stderr_tail = result.stderr.strip()[-300:]
+        return f"no output ({stderr_tail})"
     outcome = json.loads(lines[-1])
     if "error" in outcome:
         return outcome["error"]
@@ -179,18 +261,48 @@ def run_in_sandbox(module, code):
     return None
 
 
-def check(modules=None):
-    modules = modules or sorted({m for nodes in NODES.values() for m in nodes.values()})
-    codes = {module: build(module) for module in modules}
-    local = [line for module, code in codes.items() for line in runtime_violations(module, code)]
+def all_modules() -> list[str]:
+    """Az összes node-modul, amely valamelyik workflow-ban szerepel, rendezve és egyszer.
+
+    Returns
+    -------
+    list[str]
+        A modulnevek.
+    """
+    modules = set()
+    for workflow_nodes in NODES.values():
+        for module in workflow_nodes.values():
+            modules.add(module)
+    return sorted(modules)
+
+
+def check(modules: list[str] | None = None) -> int:
+    """Ellenőrzi a node-okat: helyi szabályok, a sandbox statikus ellenőrzése, majd próbafutás.
+
+    Parameters
+    ----------
+    modules : list[str] | None, optional
+        Az ellenőrizendő modulok; None esetén mind.
+
+    Returns
+    -------
+    int
+        0, ha minden rendben; különben nem nulla.
+    """
+    if not modules:
+        modules = all_modules()
+    codes = {}
+    for module in modules:
+        codes[module] = build(module)
+
+    local = []
+    for module, code in codes.items():
+        local.extend(runtime_violations(module, code))
     if local:
         print("\n".join(local))
         return 1
-    result = subprocess.run(
-        ["docker", "exec", "-i", CONTAINER, "/opt/runners/task-runner-python/.venv/bin/python",
-         "-c", VALIDATOR, stdlib_allow()],
-        input=json.dumps(codes), capture_output=True, text=True,
-    )
+
+    result = run_in_container(VALIDATOR, json.dumps(codes))
     sys.stdout.write(result.stdout + result.stderr)
     if result.returncode:
         return result.returncode
@@ -198,47 +310,76 @@ def check(modules=None):
     failed = 0
     for module, code in codes.items():
         error = run_in_sandbox(module, code)
-        print(("FAIL " if error else "run  ") + module + (f" - {error}" if error else ""))
-        failed += bool(error)
-    return 1 if failed else 0
+        if error:
+            print(f"FAIL {module} - {error}")
+            failed += 1
+        else:
+            print(f"run  {module}")
+    if failed:
+        return 1
+    return 0
 
 
-def published_workflow(workflow_id):
-    """The workflow as it runs now.
+def published_workflow(workflow_id: str) -> dict:
+    """A workflow úgy, ahogy most fut.
 
-    n8n keeps a draft (what the editor shows) and a published version (what
-    runs). The draft may hold unfinished edits, so push always starts from the
-    published version.
+    Az n8n egy piszkozatot (amit a szerkesztő mutat) és egy publikált változatot (ami
+    fut) tart. A piszkozatban befejezetlen szerkesztés lehet, ezért a push mindig a
+    publikált változatból indul.
+
+    Parameters
+    ----------
+    workflow_id : str
+        A workflow azonosítója.
+
+    Returns
+    -------
+    dict
+        A workflow az n8n importformátumában.
+
+    Raises
+    ------
+    SystemExit
+        Ha nincs ilyen azonosítójú workflow.
     """
     connection = sqlite3.connect(f"file:{DATABASE}?mode=ro", uri=True)
-    row = connection.execute(
-        "select name, settings, staticData, parentFolderId, activeVersionId "
-        "from workflow_entity where id = ?", (workflow_id,)).fetchone()
+    row = connection.execute("select name, settings, staticData, parentFolderId, activeVersionId from workflow_entity where id = ?", (workflow_id,)).fetchone()
     if row is None:
         raise SystemExit(f"no workflow with id {workflow_id}")
     name, settings, static_data, folder_id, version_id = row
-    nodes, connections = connection.execute(
-        "select nodes, connections from workflow_history where versionId = ?",
-        (version_id,)).fetchone()
+    nodes, connections = connection.execute("select nodes, connections from workflow_history where versionId = ?", (version_id,)).fetchone()
+
+    if not settings:
+        settings = "{}"
+    static = None
+    if static_data:
+        static = json.loads(static_data)
     return {
         "id": workflow_id,
         "name": name,
         "active": False,
         "nodes": json.loads(nodes),
         "connections": json.loads(connections),
-        "settings": json.loads(settings or "{}"),
-        "staticData": json.loads(static_data) if static_data else None,
+        "settings": json.loads(settings),
+        "staticData": static,
         "parentFolderId": folder_id,
     }
 
 
-def keep_trigger_state(workflow, new_nodes):
-    """Carry a renamed node's saved state over to its new name.
+def keep_trigger_state(workflow: dict, new_nodes: list[dict]) -> None:
+    """Átviszi egy átnevezett node mentett állapotát az új nevére.
 
-    n8n stores a trigger's state under "node:<name>", e.g. the IMAP trigger's
-    {"lastMessageUid": 103628}: the last mail it has seen. If the node gets a new
-    name, the state would be lost and the trigger would fetch old unread mails
-    again. Nodes are matched by id, which does not change.
+    Az n8n egy trigger állapotát "node:<név>" alatt tárolja, pl. az IMAP-trigger
+    {"lastMessageUid": 103628} értékét: az utolsó levelet, amit látott. Ha a node új
+    nevet kap, az állapot elveszne, és a trigger újra lehozná a régi olvasatlan
+    leveleket. A node-ok párosítása azonosító szerint megy, mert az nem változik.
+
+    Parameters
+    ----------
+    workflow : dict
+        A publikált workflow; a staticData-ja helyben módosul.
+    new_nodes : list[dict]
+        Az új node-ok.
     """
     state = workflow.get("staticData")
     if not state:
@@ -252,8 +393,19 @@ def keep_trigger_state(workflow, new_nodes):
             state[f"node:{node['name']}"] = state.pop(f"node:{old_name}")
 
 
-def put_python_code(workflow):
-    """Replace the code of every mapped node with the current code from nodes/."""
+def put_python_code(workflow: dict) -> None:
+    """Minden hozzárendelt node kódját kicseréli a nodes/ mappa jelenlegi kódjára.
+
+    Parameters
+    ----------
+    workflow : dict
+        A workflow; a node-jai helyben módosulnak.
+
+    Raises
+    ------
+    SystemExit
+        Ha egy hozzárendelt node hiányzik a workflow-ból.
+    """
     modules = NODES[workflow["id"]]
     found = set()
     for node in workflow["nodes"]:
@@ -263,25 +415,64 @@ def put_python_code(workflow):
         node["parameters"] = {"language": "pythonNative", "pythonCode": build(module)}
         node["typeVersion"] = 2
         found.add(node["name"])
+    # "-" is the set difference: the names in modules but not in found.
     missing = set(modules) - found
     if missing:
         raise SystemExit(f"nodes not found in the workflow: {sorted(missing)}")
 
 
-def run_n8n(*args):
-    result = subprocess.run(["n8n", *args], capture_output=True, text=True)
-    output = (result.stdout + result.stderr).strip().splitlines()
+def run_n8n(*args: str) -> str:
+    """Lefuttat egy n8n parancssori parancsot.
+
+    Parameters
+    ----------
+    *args : str
+        Az n8n argumentumai, pl. "import:workflow", "--input=FÁJL".
+
+    Returns
+    -------
+    str
+        A kimenet utolsó sora, vagy "".
+
+    Raises
+    ------
+    SystemExit
+        Ha a parancs hibával állt le; az üzenetben a kimenet utolsó 5 sora.
+    """
+    result = subprocess.run(["n8n", *args], capture_output=True, text=True, check=False)
+    output_text = (result.stdout + result.stderr).strip()
+    output = output_text.splitlines()
     if result.returncode != 0:
-        raise SystemExit("n8n " + " ".join(args) + " failed:\n" + "\n".join(output[-5:]))
-    return output[-1] if output else ""
+        last_lines = "\n".join(output[-5:])
+        raise SystemExit("n8n " + " ".join(args) + " failed:\n" + last_lines)
+    if output:
+        return output[-1]
+    return ""
 
 
-def push(workflow_id, source_file=None):
-    if check(sorted(set(NODES[workflow_id].values()))) != 0:
+def push(workflow_id: str, source_file: str | None = None) -> int:
+    """Ellenőrzi a node-okat, beteszi a kódjukat a publikált workflow-ba, és publikálja.
+
+    Parameters
+    ----------
+    workflow_id : str
+        A workflow azonosítója.
+    source_file : str | None, optional
+        Egy generált workflow-fájl; ha meg van adva, a node-ok, a kapcsolatok és a
+        beállítások ebből jönnek.
+
+    Returns
+    -------
+    int
+        0 siker esetén, 1 ha az ellenőrzés nem ment át.
+    """
+    modules = sorted(set(NODES[workflow_id].values()))
+    if check(modules) != 0:
         return 1
     workflow = published_workflow(workflow_id)
     if source_file:
-        generated = json.loads(pathlib.Path(source_file).read_text())[0]
+        source_text = pathlib.Path(source_file).read_text()
+        generated = json.loads(source_text)[0]
         keep_trigger_state(workflow, generated["nodes"])
         workflow["name"] = generated["name"]
         workflow["nodes"] = generated["nodes"]
@@ -297,22 +488,34 @@ def push(workflow_id, source_file=None):
     # Importing can drop the workflow from its folder in the n8n UI; put it back.
     if workflow["parentFolderId"]:
         connection = sqlite3.connect(DATABASE)
-        connection.execute("update workflow_entity set parentFolderId = ? where id = ?",
-                           (workflow["parentFolderId"], workflow_id))
+        connection.execute("update workflow_entity set parentFolderId = ? where id = ?", (workflow["parentFolderId"], workflow_id))
         connection.commit()
-    print(f"{workflow_id}: published. Restart n8n: "
-          "launchctl kickstart -k gui/$(id -u)/hu.turnai.n8n")
+    print(f"{workflow_id}: published. Restart n8n: launchctl kickstart -k gui/$(id -u)/hu.turnai.n8n")
     return 0
 
 
-def main(argv):
+def main(argv: list[str]) -> int:
+    """A build, check és push alparancsok szétosztása.
+
+    Parameters
+    ----------
+    argv : list[str]
+        A parancssori argumentumok.
+
+    Returns
+    -------
+    int
+        A kilépési kód; 2, ha az alparancs ismeretlen.
+    """
     if len(argv) >= 2 and argv[0] == "build":
         sys.stdout.write(build(argv[1]))
         return 0
     if argv and argv[0] == "check":
-        return check(argv[1:] or None)
+        return check(argv[1:])
     if len(argv) >= 2 and argv[0] == "push":
-        source = argv[3] if len(argv) >= 4 and argv[2] == "--from" else None
+        source = None
+        if len(argv) >= 4 and argv[2] == "--from":
+            source = argv[3]
         return push(argv[1], source)
     print(__doc__)
     return 2
