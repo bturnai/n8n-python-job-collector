@@ -14,7 +14,7 @@ models:
           - not_null
           - accepted_values:
               arguments:
-                values: ["profession.hu", "arbeitnow", "remoteok", "remotive", "nofluffjobs", "indeed"]
+                values: ["profession.hu", "arbeitnow", "remoteok", "remotive", "nofluffjobs", "indeed", "linkedin"]
       - name: title
         data_tests:
           - not_null

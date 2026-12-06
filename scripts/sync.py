@@ -205,7 +205,10 @@ SAMPLES = {
     "mail_parse": [STATE, {"json": {"data": {"forras": "indeed", "szoveg": (
         "Data Engineer\nSanofi - Budapest\nSQL &amp; Python\nMost adták fel\n"
         "https://hu.indeed.com/rc/clk/dl?jk=03692789080e0ec7&from=ja")}}},
-                   {"json": {"data": {"forras": "nofluffjobs", "html": "&amp; <b>x</b>"}}}],
+                   {"json": {"data": {"forras": "nofluffjobs", "html": "&amp; <b>x</b>"}}},
+                   {"json": {"data": {"forras": "linkedin", "szoveg": (
+                       "Data Analyst\nAcme\nBudapest\n\n1 connection\n"
+                       "View job: https://www.linkedin.com/comm/jobs/view/123/?trk=x")}}}],
     "request_click": [{"json": {"query": {"id": "123", "cim": "Data Analyst", "ceg": "Acme"}}}],
     "request_reply": [{"json": {"subject": "Re: x", "text": "Ezt kerem", "date": "2026-10-17"}}],
     "email_attachments": [{"json": {"body": {"to": "a@example.com", "subject": "s", "html": "<p>x</p>",

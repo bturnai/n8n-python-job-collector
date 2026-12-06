@@ -1,4 +1,4 @@
-"""„Ertesito level kimentese” node (NoFluffJobs- és Indeed-értesítők): nyersen elmenti a leveleket.
+"""„Ertesito level kimentese” node (LinkedIn-, NoFluffJobs- és Indeed-értesítők): nyersen elmenti a leveleket.
 
 Úgy működik, mint a linkedin_mail.py: az IMAP-trigger átadja a levelet, ez a node
 egy JSON-fájlt készít belőle az `allasfigyelo/levelek/` mappába. A 21:30-as gyűjtő
@@ -10,6 +10,9 @@ Ugyanaz a levél → ugyanaz a fájlnév, így a kétszer kézbesített levél a
 fájlját írja felül.
 
 Egy kimeneti fájlnév például: "indeed_2026-11-14_4c1d2e3f.json"
+
+A LinkedIn-levelek 2026-12-06 óta ide is bekerülnek, nem csak a linkedin_mail.py
+mappájába: azt a 21:40-es Claude-feladat olvassa és üríti, ezt a gyűjtő.
 """
 
 from datetime import datetime
@@ -34,11 +37,14 @@ def source_of(sender: str) -> str:
     Returns
     -------
     str
-        "nofluffjobs", "indeed", vagy "egyeb" (ezt a feldolgozó kihagyja). Például
+        "linkedin", "nofluffjobs", "indeed", vagy "egyeb" (ezt a feldolgozó kihagyja). Például
+        source_of("jobalerts-noreply@linkedin.com") → "linkedin",
         source_of("notifications@nofluffjobs.com") → "nofluffjobs",
         source_of("donotreply@jobalert.indeed.com") → "indeed".
     """
     sender = sender.lower()
+    if "linkedin" in sender:
+        return "linkedin"
     if "nofluffjobs" in sender:
         return "nofluffjobs"
     if "indeed" in sender:

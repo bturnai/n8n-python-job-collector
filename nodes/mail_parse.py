@@ -1,4 +1,4 @@
-"""„Ertesito levelek feldolgozasa” node: állások a mentett NoFluffJobs- és Indeed-értesítőkből.
+"""„Ertesito levelek feldolgozasa” node: állások a mentett LinkedIn-, NoFluffJobs- és Indeed-értesítőkből.
 
 Bemenet: a duplikátumszűrő állapota, és mentett értesítőfájlonként egy elem (az
 alert_mail.py írta, az „Extract from File” node a "data" alá tette).
@@ -8,11 +8,13 @@ legfeljebb MAX_NEW; vagy egyetlen „nincs új állás” jelző.
 A fájlok a mappában maradnak, és minden este újra beolvasódnak. Ez nem gond: egy
 egyszer begyűjtött állás a látottak listáján van, így legközelebb kimarad.
 
-A két oldal másképp írja az értesítőt:
+A három oldal másképp írja az értesítőt:
 - Az Indeed sima szöveges részt küld; minden állás egy sorblokk (parse_indeed).
 - A NoFluffJobs csak HTML-t küld; minden állás egy táblázatsor (parse_nofluffjobs).
+- A LinkedIn szöveges részében minden állás cím, cég és helyszín, utána a
+  „View job:” link (parse_linkedin).
 Egyik levél sem tartalmazza a teljes hirdetésszöveget, csak egy rövid kivonatot
-(Indeed) vagy semmit (NoFluffJobs).
+(Indeed) vagy semmit (NoFluffJobs, LinkedIn).
 """
 
 import html
@@ -361,6 +363,109 @@ def parse_nofluffjobs(page: str) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# LinkedIn
+# ---------------------------------------------------------------------------
+# A real job from the text part of a LinkedIn job alert (2026-12-05), the link shortened:
+#
+#   Data Engineer gyakornok
+#   Bosch Hungary
+#   Budapest
+#
+#   3 connections
+#   View job: https://www.linkedin.com/comm/jobs/view/4497316426/?trackingId=...
+#
+#   ---------------------------------------------------------
+#
+# Title, company and location are the three lines before the link. Between them
+# and the link there may be extra lines ("3 connections", "This company is actively
+# hiring"), and before the first job the greeting of the mail. So the parser starts
+# at every "View job:" line and walks upwards: it skips the extra lines and keeps
+# the first three other lines, but never goes past the dashed line before the job.
+
+LINKEDIN_VIEW = re.compile(r"^View job: https://www\.linkedin\.com/comm/jobs/view/(\d+)/")
+# The extra lines seen in 299 alerts (2026-08-30 - 12-06).
+LINKEDIN_EXTRA = re.compile(r"^(This company is actively hiring|Apply with resume & profile|\d+ connections?|\d+ (school|company) alumni)$")
+# The dashed line between two jobs.
+SEPARATOR = re.compile(r"^-{20,}$")
+
+
+def linkedin_header(lines: list[str], view_line: int) -> list[str]:
+    """Megkeresi egy LinkedIn-állás cím, cég és helyszín sorát a „View job:” sor fölött.
+
+    Parameters
+    ----------
+    lines : list[str]
+        A levél sorai, a végükön lévő szóközök nélkül.
+    view_line : int
+        A „View job:” sor sorszáma.
+
+    Returns
+    -------
+    list[str]
+        [cím, cég, helyszín]; ha nincs meg mind a három, kevesebb elem.
+    """
+    header = []
+    k = view_line - 1
+    while k >= 0 and len(header) < 3:
+        line = lines[k]
+        if SEPARATOR.match(line):
+            break
+        if line != "" and not LINKEDIN_EXTRA.match(line):
+            # Walking upwards, so each line goes in front of the ones found before.
+            header.insert(0, line)
+        k = k - 1
+    return header
+
+
+def parse_linkedin(text: str) -> list[dict]:
+    """Kiolvassa az állásokat egy LinkedIn-értesítő szöveges részéből.
+
+    Parameters
+    ----------
+    text : str
+        A levél szöveges része.
+
+    Returns
+    -------
+    list[dict]
+        Az állások, a profession.hu-állásokkal azonos mezőkkel.
+    """
+    text = text.replace("\r\n", "\n")
+    lines = []
+    for line in text.split("\n"):
+        lines.append(js_trim(line))
+
+    jobs = []
+    for i, line in enumerate(lines):
+        link = LINKEDIN_VIEW.match(line)
+        if link is None:
+            continue
+        job_id = link.group(1)
+        header = linkedin_header(lines, i)
+        if len(header) < 3:
+            continue
+        title = header[0]
+        company = header[1]
+        location = header[2]
+
+        job = {
+            "id": "linkedin:" + job_id,
+            "title": title,
+            "company": company,
+            "location": location,
+            "placeLabel": place_label(location),
+            # The link in the mail carries personal tracking codes; this one does not.
+            "url": f"https://www.linkedin.com/jobs/view/{job_id}/",
+            "techs": "",
+            "description": "",
+            "salaryInfo": "",
+            "forras": "linkedin",
+        }
+        jobs.append(job)
+    return jobs
+
+
+# ---------------------------------------------------------------------------
 # The node
 # ---------------------------------------------------------------------------
 
@@ -384,6 +489,9 @@ def parse_mail(mail: dict) -> list[dict]:
     if mail.get("forras") == "nofluffjobs":
         page = mail.get("html") or ""
         return parse_nofluffjobs(page)
+    if mail.get("forras") == "linkedin":
+        text = mail.get("szoveg") or ""
+        return parse_linkedin(text)
     return []
 
 

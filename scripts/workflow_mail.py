@@ -4,8 +4,10 @@ Egy IMAP-trigger három feladót figyel. Utána egy If node kettéválasztja a l
 
   IMAP-trigger (LinkedIn, NoFluffJobs, Indeed)
     -> „LinkedIn level?”
-         igen -> linkedin_mail.py -> allasfigyelo/linkedin/<fájl>   (az esti Claude-feladat
+         igen -> linkedin_mail.py -> allasfigyelo/linkedin/<fájl>   (a 21:40-es Claude-feladat
                  olvassa, 2026-10-18 óta változatlanul)
+              -> alert_mail.py    -> allasfigyelo/levelek/<fájl>    (2026-12-06 óta: így a
+                 LinkedIn-állások is az adatbázisba kerülnek)
          nem  -> alert_mail.py    -> allasfigyelo/levelek/<fájl>    (a 21:30-as gyűjtő
                  olvassa, mail_parse.py)
 
@@ -223,8 +225,9 @@ def build_workflow(data_dir: str) -> dict:
 
     connections = {
         "Allasertesito levelek figyelese": {"main": [link("LinkedIn level?")]},
-        # The If node has two outputs: [0] true, [1] false.
-        "LinkedIn level?": {"main": [link("Level kimentese"), link("Ertesito level kimentese")]},
+        # The If node has two outputs: [0] true, [1] false. A LinkedIn mail (true) goes
+        # to both save nodes: one for the 21:40 Claude task, one for the collector.
+        "LinkedIn level?": {"main": [link("Level kimentese") + link("Ertesito level kimentese"), link("Ertesito level kimentese")]},
         "Level kimentese": {"main": [link("Szoveggé alakitas")]},
         "Szoveggé alakitas": {"main": [link("Fajl mentese")]},
         "Ertesito level kimentese": {"main": [link("Ertesito szoveggé alakitas")]},

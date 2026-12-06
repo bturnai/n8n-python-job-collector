@@ -1,4 +1,4 @@
-"""A NoFluffJobs és Indeed állásértesítő e-mailek tesztjei (alert_mail.py, mail_parse.py).
+"""A LinkedIn-, NoFluffJobs- és Indeed-állásértesítő e-mailek tesztjei (alert_mail.py, mail_parse.py).
 
 A kis bemenetek valódi értesítőkből vannak kivágva (2026-11-12 – 11-14). A végén lévő
 tesztek a tests/fixtures/levelek/ valódi .eml fájljait olvassák (nincsenek a gitben: a
@@ -60,6 +60,40 @@ Ne oszd meg másokkal ezt az e-mailt
 Adatvédelmi szabályzat: https://hu.indeed.com/legal?hl=hu#privacy
 """
 
+
+# The shape of a real LinkedIn alert (2026-12-05): the greeting, three jobs with
+# different extra lines, the footer. Tracking codes and the name are left out.
+LINKEDIN_TEXT = """Hi there,
+Bosch Hungary is hiring for a Data Engineer gyakornok role. This is based on your alert for "adat elemzo".
+Data Engineer gyakornok
+Bosch Hungary
+Budapest
+
+3 connections
+View job: https://www.linkedin.com/comm/jobs/view/4497316426/?trackingId=abc&trk=xyz
+
+---------------------------------------------------------
+
+Reporting & Analytics Professional
+Tessero
+Budapest, Hungary
+
+1 connection
+Apply with resume & profile
+View job: https://www.linkedin.com/comm/jobs/view/4497303112/?trackingId=abc
+
+---------------------------------------------------------
+
+Üzletfejlesztési gyakornok
+Egis Pharmaceuticals PLC
+Budapest
+View job: https://www.linkedin.com/comm/jobs/view/4482070913/?trackingId=abc
+
+---------------------------------------------------------
+
+See all jobs on LinkedIn:  https://www.linkedin.com/comm/jobs/search-results/?keywords=adat
+Manage your job alerts:  https://www.linkedin.com/comm/jobs/alerts
+"""
 
 def click_link(address: str) -> str:
     """Egy NoFluffJobs kattintásszámláló link az address körül, mint a valódi levelekben.
@@ -257,6 +291,51 @@ def test_clean_text_decodes_entities() -> None:
     assert mail_parse.clean_text(" <b>R&amp;D</b>  Analyst ") == "R&D Analyst"
 
 
+# --- LinkedIn ----------------------------------------------------------------
+
+
+def test_linkedin_jobs_from_the_text_part() -> None:
+    """A LinkedIn-állások a szöveges részből jönnek; a köszönés és az extra sorok kimaradnak."""
+    jobs = mail_parse.parse_linkedin(LINKEDIN_TEXT)
+    ids = []
+    for job in jobs:
+        ids.append(job["id"])
+    assert ids == ["linkedin:4497316426", "linkedin:4497303112", "linkedin:4482070913"]
+    assert jobs[0] == {
+        "id": "linkedin:4497316426",
+        "title": "Data Engineer gyakornok",
+        "company": "Bosch Hungary",
+        "location": "Budapest",
+        "placeLabel": "Barmilyen (helyszini is)",
+        "url": "https://www.linkedin.com/jobs/view/4497316426/",
+        "techs": "",
+        "description": "",
+        "salaryInfo": "",
+        "forras": "linkedin",
+    }
+    # "1 connection" and "Apply with resume & profile" are extra lines, not the location.
+    assert jobs[1]["location"] == "Budapest, Hungary"
+    # No extra line and no empty line before the link.
+    assert jobs[2]["company"] == "Egis Pharmaceuticals PLC"
+
+
+def test_linkedin_windows_line_endings() -> None:
+    """Windows-sorvégekkel is ugyanazok az állások jönnek ki."""
+    jobs = mail_parse.parse_linkedin(LINKEDIN_TEXT.replace("\n", "\r\n"))
+    assert len(jobs) == 3
+    assert jobs[1]["title"] == "Reporting & Analytics Professional"
+
+
+def test_linkedin_mail_goes_to_the_linkedin_parser() -> None:
+    """A "linkedin" forrású mentett levél a LinkedIn-olvasóhoz kerül; csak az adatos cím marad meg."""
+    output = mail_parse.main([state(ids=["linkedin:4497316426"]), saved("linkedin", text=LINKEDIN_TEXT)])
+    ids = []
+    for item in output:
+        ids.append(item["json"]["id"])
+    # Bosch: seen. Üzletfejlesztési gyakornok: not a data title.
+    assert ids == ["linkedin:4497303112"]
+
+
 # --- The collector node -------------------------------------------------------
 
 
@@ -337,6 +416,16 @@ def test_alert_mail_same_mail_same_file() -> None:
     again = alert_mail.main([imap_item("notifications@nofluffjobs.com", page=NFJ_HTML)], now=NOW)
     assert first == again
 
+
+
+def test_alert_mail_saves_linkedin_mails_too() -> None:
+    """A LinkedIn-levél is mentődik, "linkedin" forrással és fájlnév-előtaggal."""
+    output = alert_mail.main([imap_item("jobalerts-noreply@linkedin.com", text=LINKEDIN_TEXT)], now=NOW)
+    assert output[0]["json"]["filename"].startswith("linkedin_2026-11-14_")
+    record = json.loads(output[0]["json"]["tartalom"])
+    assert record["forras"] == "linkedin"
+    jobs = mail_parse.main([state(), {"json": {"data": record}}])
+    assert len(jobs) == 2
 
 def test_saved_mail_goes_through_the_parser() -> None:
     """alert_mail kimenete → fájl → mail_parse: ugyanazok az állások, mint közvetlenül."""
@@ -468,6 +557,18 @@ def test_alert_job_becomes_a_database_row() -> None:
     assert nilfisk["source_file"] == "allasok_2026-11-14.json"
 
 
+
+def test_linkedin_job_becomes_a_database_row() -> None:
+    """Egy LinkedIn-állás helyes adatbázis-sor lesz, leírás nélkül."""
+    rows = mail_to_rows([{"forras": "linkedin", "szoveg": LINKEDIN_TEXT, "html": ""}])
+    ids = []
+    for row in rows:
+        ids.append(row["id"])
+    assert ids == ["linkedin:4497316426", "linkedin:4497303112"]
+    assert rows[0]["source"] == "linkedin"
+    assert rows[0]["url"] == "https://www.linkedin.com/jobs/view/4497316426/"
+    assert rows[0]["description"] is None
+
 @pytest.mark.skipif(not HAS_REAL_MAILS, reason="no real alert mails in tests/fixtures/levelek")
 def test_real_mails_become_database_rows() -> None:
     """A valódi levelek adatos állásai adatbázis-sorok lesznek, mindkét forrásból."""
@@ -497,11 +598,14 @@ def mail_workflow() -> dict:
 
 
 def test_mail_workflow_routes_linkedin_and_the_other_alerts_apart() -> None:
-    """A LinkedIn-levelek és a többi értesítő külön ágon, külön mappába mennek."""
+    """A LinkedIn-levelek a Claude-feladat mappájába is mennek; a többi értesítő csak a gyűjtőébe."""
     workflow = mail_workflow()
     split = workflow["connections"]["LinkedIn level?"]["main"]
-    # True: LinkedIn, as before.
-    assert split[0][0]["node"] == "Level kimentese"
+    # True: LinkedIn, to the Claude task's folder as before, and to the collector's folder.
+    true_targets = []
+    for target in split[0]:
+        true_targets.append(target["node"])
+    assert true_targets == ["Level kimentese", "Ertesito level kimentese"]
     # False: NoFluffJobs, Indeed.
     assert split[1][0]["node"] == "Ertesito level kimentese"
     paths = {}

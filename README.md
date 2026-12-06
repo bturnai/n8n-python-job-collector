@@ -1,7 +1,7 @@
 # n8n job collector with Python Code nodes
 
 A daily job-collection pipeline: n8n schedules the run, downloads job listings
-from profession.hu, reads the NoFluffJobs and Indeed job-alert e-mails, and
+from profession.hu, reads the LinkedIn, NoFluffJobs and Indeed job-alert e-mails, and
 writes a de-duplicated JSON list for a later review step. Every transformation step is a **Python** Code node, running in
 n8n's native Python task runner inside Docker.
 
@@ -23,7 +23,7 @@ schedule 21:30 / webhook / manual
   │    download detail pages
   │    merge job + page
   │    extract posting text ──────────────► extract_text.py
-  ├─ alert e-mails in levelek/ (NoFluffJobs, Indeed)
+  ├─ alert e-mails in levelek/ (LinkedIn, NoFluffJobs, Indeed)
   │    take the new data jobs out ────────► mail_parse.py
   ├─ drop in-run duplicates ──────────────► dedupe.py
   │    build report + new state ──────────► report.py
@@ -51,14 +51,19 @@ diagnostics e-mails. This was added after profession.hu's firewall started
 blocking requests that imitated a browser, and ten days passed unnoticed.
 
 The job-alert mail workflow (`scripts/workflow_mail.py`) has one IMAP trigger
-for LinkedIn, NoFluffJobs and Indeed; an If node sends LinkedIn mails down the
-old path and saves the other two raw into `levelek/` (`alert_mail.py`), where
-the collector reads them in the evening. Indeed's alert has a plain-text part with one block
+for LinkedIn, NoFluffJobs and Indeed. All three are saved raw into `levelek/`
+(`alert_mail.py`), where the collector reads them in the evening; an If node also
+sends LinkedIn mails down the old path, to `linkedin/`, for a separate evening task
+that looks up the companies' own career pages. LinkedIn's alert has a plain-text
+part: title, company and location lines above each "View job" link, sometimes with
+extra lines such as "3 connections" in between, which the parser skips. The
+LinkedIn mails from before 2026-12-06 were loaded once with
+`scripts/backfill_linkedin.py`, each with its mail's date. Indeed's alert has a plain-text part with one block
 per job; NoFluffJobs sends only HTML, and its job links go through a click
 counter whose real address is base64-encoded (decoded by hand: the sandbox has
 no `base64` module). The stored links carry no personal tracking codes. The
 alerts hold no full posting text, so these rows have a snippet (Indeed) or no
-description (NoFluffJobs). A job that also appears on profession.hu is kept
+description (NoFluffJobs, LinkedIn). A job that also appears on profession.hu is kept
 once, with profession.hu's full text.
 
 The saved mails stay in the folder and are read again every evening; the
