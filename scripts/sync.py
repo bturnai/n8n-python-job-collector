@@ -38,6 +38,10 @@ NODES = {
         "Duplikatumok kiszurese": "dedupe",
         "Riport osszeallitasa": "report",
         "Ertesito levelek feldolgozasa": "mail_parse",
+        "ATS-listak keresei": "ats_urls",
+        "ATS-allasok szurese": "ats_parse",
+        "ATS-leiras kinyerese": "ats_detail",
+        "ATS-statusz": "ats_status",
     },
     # Since 2026-11-14 also NoFluffJobs and Indeed alerts (scripts/workflow_mail.py).
     "linkedinmail0001": {"Level kimentese": "linkedin_mail", "Ertesito level kimentese": "alert_mail"},
@@ -209,6 +213,17 @@ SAMPLES = {
                    {"json": {"data": {"forras": "linkedin", "szoveg": (
                        "Data Analyst\nAcme\nBudapest\n\n1 connection\n"
                        "View job: https://www.linkedin.com/comm/jobs/view/123/?trk=x")}}}],
+    "ats_urls": [{"json": {"data": {"cegek": [
+        {"nev": "Acme", "rendszer": "greenhouse", "kulcs": "acme"},
+        {"nev": "Beta", "rendszer": "workday", "kulcs": "beta", "wd": "wd1", "oldal": "Careers", "szuro": {"locationCountry": ["x"]}}]}}}],
+    "ats_parse": [STATE, {"json": {"ceg": "Acme", "rendszer": "greenhouse", "kulcs": "acme", "data": (
+        '{"jobs": [{"id": 1, "title": "Data Engineer", "location": {"name": "Budapest, Hungary"}, '
+        '"absolute_url": "https://example.com/1"}]}')}},
+                  {"json": {"ceg": "Beta", "rendszer": "workday", "kulcs": "beta", "error": {"message": "429"}}}],
+    "ats_detail": [{"json": {"id": "greenhouse:acme:1", "title": "Data Engineer", "rendszer": "greenhouse",
+                             "allasUrl": "https://example.com/1", "data": '{"content": "&lt;p&gt;SQL &amp;amp; dbt&lt;/p&gt;"}'}},
+                   {"json": {"__empty": True}}],
+    "ats_status": [{"json": {"__empty": True, "atsStatusz": [{"ceg": "Acme", "hibak": []}]}}],
     "request_click": [{"json": {"query": {"id": "123", "cim": "Data Analyst", "ceg": "Acme"}}}],
     "request_reply": [{"json": {"subject": "Re: x", "text": "Ezt kerem", "date": "2026-10-17"}}],
     "email_attachments": [{"json": {"body": {"to": "a@example.com", "subject": "s", "html": "<p>x</p>",

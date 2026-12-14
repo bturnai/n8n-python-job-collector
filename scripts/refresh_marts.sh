@@ -11,6 +11,8 @@ DATA_DIR=${1:?usage: refresh_marts.sh DATA_DIR}
 DATA_DIR=$(cd "$DATA_DIR" && pwd)   # absolute, because of the cd below
 
 "$ROOT/.venv/bin/python" "$ROOT/scripts/load_postgres.py" "$DATA_DIR"
+# The company name table for the cross-source de-duplication, from config/ats_cegek.json.
+"$ROOT/.venv/bin/python" "$ROOT/scripts/ats_aliases.py"
 cd "$ROOT/dbt"
 "$ROOT/.venv/bin/dbt" build --quiet
 echo "marts rebuilt"

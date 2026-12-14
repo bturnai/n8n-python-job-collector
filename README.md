@@ -1,7 +1,8 @@
 # n8n job collector with Python Code nodes
 
 A daily job-collection pipeline: n8n schedules the run, downloads job listings
-from profession.hu, reads the LinkedIn, NoFluffJobs and Indeed job-alert e-mails, and
+from profession.hu, reads the LinkedIn, NoFluffJobs and Indeed job-alert e-mails,
+queries the job systems of 21 companies (Greenhouse, Lever, SmartRecruiters, Workday), and
 writes a de-duplicated JSON list for a later review step. Every transformation step is a **Python** Code node, running in
 n8n's native Python task runner inside Docker.
 
@@ -25,6 +26,13 @@ schedule 21:30 / webhook / manual
   │    extract posting text ──────────────► extract_text.py
   ├─ alert e-mails in levelek/ (LinkedIn, NoFluffJobs, Indeed)
   │    take the new data jobs out ────────► mail_parse.py
+  ├─ company job systems (config/ats_cegek.json)
+  │    build list requests ───────────────► ats_urls.py
+  │    download lists (GET or POST)
+  │    pick new Hungarian data jobs ──────► ats_parse.py
+  │    │  └ write allapot/ats_<date>.json ─► ats_status.py
+  │    download each job's detail
+  │    take the description out ──────────► ats_detail.py
   ├─ drop in-run duplicates ──────────────► dedupe.py
   │    build report + new state ──────────► report.py
   └─ write allasok_<date>.json/.md, latott.json
@@ -73,8 +81,42 @@ items but fails with "No file(s) found", and that stopped the whole run,
 profession.hu included. The node now continues on error, and the parser skips
 the error item.
 
-LinkedIn alerts are not parsed into rows: a separate evening review reads them
-and checks the companies' own career pages. Other small workflows store
+### Company job systems (ATS)
+
+Many companies publish their openings through a job system with a public JSON
+interface. `config/ats_cegek.json` lists 21 of them, picked from the companies
+that appeared most often in my LinkedIn alerts: Greenhouse, Lever and
+SmartRecruiters have documented public endpoints; Workday's `wday/cxs` endpoint is
+not documented but is public (robots.txt allows it), and each company needs its
+own Hungary filter ID. Lists come one request every 2 seconds, details one every 3:
+during the first probe, Workday answered quick requests with 429 and a Cloudflare
+challenge. A job whose detail does not arrive is kept without a description; the
+challenge is never worked around.
+
+On 2026-12-14 the 21 companies had about 440 open Hungarian jobs. A title filter
+keeps data and AI roles, drops senior and lead roles and language conditions, keeps
+an analyst or BI title only with an engineering, AI or Python word, and keeps an
+internship only in software, IT or data: 32 jobs passed. Two things the probe
+showed: Workday answers a page past the end with the first page again (jobs are
+counted once, by id), and Bosch posts the same job under several ids (kept once per
+company and title in a run).
+
+Every run writes `allapot/ats_<date>.json`: requests, errors, Hungarian jobs and new
+jobs per company. The evening diagnostics reports an error, three days of zero
+Hungarian jobs (usually a changed endpoint or filter), and jobs without a description.
+
+The same job can now arrive from a LinkedIn alert, profession.hu and the company's
+own system. `mart_new_postings` treats two rows as one job when company, title and
+city match; company names are made uniform first through a seed table generated
+from the config (`scripts/ats_aliases.py`: "Bosch Hungary" is "Bosch"). A job is
+shown once in 60 days, and on the same day the company's own system wins, because it
+has the full text. Replayed on the days since 2026-11-20, this dropped 0 to 4 rows a
+day, mostly LinkedIn alerts repeating a job already shown.
+
+LinkedIn alerts are parsed into rows too (since 2026-12-06), and a separate evening
+review still checks the career pages of the companies not in the ATS list. When it
+finds one of the four systems there, it proposes the company for the list; I
+approve each one. Other small workflows store
 application requests from a one-click e-mail button or an e-mail reply
 (`request_click.py`, `request_reply.py`). The e-mail sender workflow turns
 optional base64 attachments into n8n binary data (`email_attachments.py`).
@@ -273,6 +315,10 @@ scripts/
   export_review.py       writes the evening review's daily list from the mart (all sources)
   embed.py               embeds postings locally (multilingual-e5-small) into pgvector
   rag.py                 picks the most similar labelled train postings as examples
+  ats_aliases.py         writes the company name seed for dbt from config/ats_cegek.json
+  backfill_linkedin.py   one-off load of the LinkedIn alerts from before 2026-12-06
+config/     ats_cegek.json: the companies whose job systems are queried
+dbt/        staging and marts; seeds/company_aliases.csv (generated)
 prompts/    the scoring prompt, one file per version
 sql/        PostgreSQL tables (raw postings, LLM verdicts, posting embeddings)
 runner/     docker-compose.yml and the runner's allow-list for the external task runner

@@ -1,0 +1,18 @@
+version: 2
+
+seeds:
+  - name: company_aliases
+    description: >
+      Company name variants from config/ats_cegek.json (scripts/ats_aliases.py), so the
+      same company is one company across sources: "bosch hungary" -> "Bosch".
+    config:
+      schema: staging
+    columns:
+      - name: alias
+        description: The name as a source writes it, in lower case.
+        data_tests:
+          - unique
+          - not_null
+      - name: company
+        data_tests:
+          - not_null

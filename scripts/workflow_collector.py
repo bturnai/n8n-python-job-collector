@@ -11,9 +11,16 @@ ezért a gráf ezeket kifejezetten megépíti:
 * `$('Másik node')` (egy másik node kimenetének olvasása) -> Merge node-ok kapcsolják
   össze minden HTTP-választ az őt kérő elemmel, pozíció szerint.
 
+Három forrás-ág fut párhuzamosan: a profession.hu, az értesítő levelek (levelek/), és
+2026-12-14 óta a cégek saját állásrendszerei (ATS: Greenhouse, Lever, SmartRecruiters,
+Workday; a cégek listája a config/ats_cegek.json). Az ATS-ág lépései:
+
+    cégek -> lista-kérések -> letöltés -> szűrés (+ látott-lista) -> részlet letöltése -> leírás
+                                                     └-> státuszfájl (allapot/ats_<nap>.json)
+
 Használat:
   python scripts/workflow_collector.py --data-dir MAPPA --out FÁJL
-      [--id ID] [--name NÉV] [--webhook-path ÚTVONAL] [--no-schedule]
+      [--id ID] [--name NÉV] [--webhook-path ÚTVONAL] [--no-schedule] [--ats-config FÁJL]
 """
 
 import argparse
@@ -21,13 +28,16 @@ import json
 import pathlib
 import sys
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
 import sync
 
 # An honest client name, not a browser imitation: since 2026-10-31 profession.hu's firewall
 # blocks requests that claim to be Chrome but do not behave like one.
 USER_AGENT = "allasfigyelo/1.0 (+https://github.com/bturnai/n8n-python-job-collector)"
 ACCEPT_LANGUAGE = {"name": "Accept-Language", "value": "hu-HU,hu;q=0.9"}
+ACCEPT_JSON = {"name": "Accept", "value": "application/json"}
+ATS_CONFIG = ROOT / "config" / "ats_cegek.json"
 
 
 def python_node(name: str, module: str, x: int, y: int) -> dict:
@@ -82,7 +92,7 @@ def http_node(name: str, x: int, y: int, accept_header: dict, interval: int | No
     """
     batch = {"batchSize": 1}
     if interval:
-        # Be polite to profession.hu.
+        # Be polite to the sites: one request every `interval` milliseconds.
         batch["batchInterval"] = interval
     headers = [{"name": "User-Agent", "value": USER_AGENT}, accept_header]
     options = {
@@ -103,6 +113,38 @@ def http_node(name: str, x: int, y: int, accept_header: dict, interval: int | No
             "options": options,
         },
     }
+
+
+def ats_list_node(name: str, x: int, y: int) -> dict:
+    """Az ATS-listák HTTP node-ja: GET vagy POST, ahogy a bejövő elem kéri.
+
+    A Greenhouse, a Lever és a SmartRecruiters GET-et vár, a Workday POST-ot JSON-törzzsel.
+    A módszert és a törzset az elem adja (ats_urls.py: method, body), így egy node elég.
+    Két kérés között 2 másodperc szünet: egy cég lapozó kérései egymás után jönnek, és
+    a Workday 2026-12-14-én a gyors próbakérésekre 429-cel válaszolt.
+
+    Parameters
+    ----------
+    name : str
+        A node neve.
+    x : int
+        A node vízszintes helye a szerkesztőben.
+    y : int
+        A node függőleges helye a szerkesztőben.
+
+    Returns
+    -------
+    dict
+        Az n8n node leírása.
+    """
+    node = http_node(name, x, y, ACCEPT_JSON, interval=2000)
+    parameters = node["parameters"]
+    parameters["method"] = "={{ $json.method }}"
+    parameters["sendBody"] = "={{ $json.method === 'POST' }}"
+    parameters["contentType"] = "json"
+    parameters["specifyBody"] = "json"
+    parameters["jsonBody"] = "={{ $json.body }}"
+    return node
 
 
 def merge_node(name: str, x: int, y: int, by_position: bool) -> dict:
@@ -189,7 +231,7 @@ def write_node(name: str, x: int, y: int, path_expr: str) -> dict:
     }
 
 
-def build_workflow(data_dir: str, wf_id: str, name: str, webhook_path: str, webhook_id: str, schedule: bool = True) -> dict:
+def build_workflow(data_dir: str, wf_id: str, name: str, webhook_path: str, webhook_id: str, schedule: bool = True, ats_config: str = str(ATS_CONFIG)) -> dict:
     """Összeállítja a teljes gyűjtő-workflow-t.
 
     Parameters
@@ -206,6 +248,8 @@ def build_workflow(data_dir: str, wf_id: str, name: str, webhook_path: str, webh
         A webhook azonosítója.
     schedule : bool, optional
         Ha True, egy napi 21:30-as időzítő is bekerül.
+    ats_config : str, optional
+        Az ATS-cégek listája (config/ats_cegek.json) abszolút útvonallal.
 
     Returns
     -------
@@ -217,6 +261,7 @@ def build_workflow(data_dir: str, wf_id: str, name: str, webhook_path: str, webh
     alert_dir = f"{data_dir}/levelek"
     # {{{{ and }}}} in an f-string give {{ and }}, the n8n expression brackets.
     report_path = f"={data_dir}/{{{{ $('Riport osszeallitasa').item.json.filename }}}}"
+    ats_status_path = f"={data_dir}/allapot/{{{{ $('ATS-statusz').item.json.filename }}}}"
     json_path = f"={data_dir}/{{{{ $('Riport osszeallitasa').item.json.jsonFilename }}}}"
     nodes = [
         {"name": "Kezi inditas", "type": "n8n-nodes-base.manualTrigger", "typeVersion": 1, "position": [-448, 208], "parameters": {}},
@@ -286,8 +331,36 @@ def build_workflow(data_dir: str, wf_id: str, name: str, webhook_path: str, webh
         merge_node("Levelek + latott-lista", 672, 864, by_position=False),
         python_node("Ertesito levelek feldolgozasa", "mail_parse", 896, 864),
         merge_node("Profession + levelek", 1792, 0, by_position=False),
+        # The companies' own job systems (ATS), from config/ats_cegek.json.
+        {
+            "name": "ATS cegek beolvasasa",
+            "type": "n8n-nodes-base.readWriteFile",
+            "typeVersion": 1.1,
+            "position": [0, 1088],
+            "parameters": {"fileSelector": ats_config, "options": {}},
+        },
+        {
+            "name": "ATS cegek JSON",
+            "type": "n8n-nodes-base.extractFromFile",
+            "typeVersion": 1.1,
+            "position": [224, 1088],
+            "parameters": {"operation": "fromJson", "options": {}},
+        },
+        python_node("ATS-listak keresei", "ats_urls", 448, 1088),
+        ats_list_node("ATS-listak letoltese", 672, 1088),
+        merge_node("ATS-listak + keresek", 896, 1088, by_position=True),
+        merge_node("ATS-listak + latott-lista", 1120, 1088, by_position=False),
+        python_node("ATS-allasok szurese", "ats_parse", 1344, 1088),
+        # Workday answered the quick test requests with 429: 3 seconds between details.
+        http_node("ATS-leiras letoltese", 1568, 1088, ACCEPT_JSON, interval=3000),
+        merge_node("ATS-allas + leiras", 1792, 1088, by_position=True),
+        python_node("ATS-leiras kinyerese", "ats_detail", 2016, 1088),
+        python_node("ATS-statusz", "ats_status", 1568, 1312),
+        to_text_node("ATS-statusz alakitas", 1792, 1312, "tartalom", "={{ $json.filename }}"),
+        write_node("ATS-statusz mentese", 2016, 1312, ats_status_path),
+        merge_node("Minden forras", 2016, 0, by_position=False),
     ]
-    starts = ["Keresesi URL-ek", "Latott-lista beolvasasa", "Ertesito levelek beolvasasa"]
+    starts = ["Keresesi URL-ek", "Latott-lista beolvasasa", "Ertesito levelek beolvasasa", "ATS cegek beolvasasa"]
     triggers = ["Kezi inditas", "Webhook inditas"]
     if schedule:
         daily_rule = {"interval": [{"field": "days", "triggerAtHour": 21, "triggerAtMinute": 30}]}
@@ -336,7 +409,26 @@ def build_workflow(data_dir: str, wf_id: str, name: str, webhook_path: str, webh
         ("Levelek + latott-lista", "Ertesito levelek feldolgozasa", 0),
         ("Hirdetes-szoveg kinyerese", "Profession + levelek", 0),
         ("Ertesito levelek feldolgozasa", "Profession + levelek", 1),
-        ("Profession + levelek", "Duplikatumok kiszurese", 0),
+        # ATS branch.
+        ("ATS cegek beolvasasa", "ATS cegek JSON", 0),
+        ("ATS cegek JSON", "ATS-listak keresei", 0),
+        ("ATS-listak keresei", "ATS-listak letoltese", 0),
+        ("ATS-listak keresei", "ATS-listak + keresek", 0),
+        ("ATS-listak letoltese", "ATS-listak + keresek", 1),
+        ("Latott-lista JSON", "ATS-listak + latott-lista", 0),
+        ("ATS-listak + keresek", "ATS-listak + latott-lista", 1),
+        ("ATS-listak + latott-lista", "ATS-allasok szurese", 0),
+        ("ATS-allasok szurese", "ATS-leiras letoltese", 0),
+        ("ATS-allasok szurese", "ATS-allas + leiras", 0),
+        ("ATS-leiras letoltese", "ATS-allas + leiras", 1),
+        ("ATS-allas + leiras", "ATS-leiras kinyerese", 0),
+        ("ATS-allasok szurese", "ATS-statusz", 0),
+        ("ATS-statusz", "ATS-statusz alakitas", 0),
+        ("ATS-statusz alakitas", "ATS-statusz mentese", 0),
+        # Every source together, then the in-run de-duplication.
+        ("Profession + levelek", "Minden forras", 0),
+        ("ATS-leiras kinyerese", "Minden forras", 1),
+        ("Minden forras", "Duplikatumok kiszurese", 0),
     ])
     connections = {}
     for source, target, index in links:
@@ -371,9 +463,10 @@ def main(argv: list[str]) -> None:
     parser.add_argument("--webhook-path", default="allasfigyelo-inditas")
     parser.add_argument("--webhook-id", default="a11a5f19-0000-4000-8000-000000000001")
     parser.add_argument("--no-schedule", action="store_true")
+    parser.add_argument("--ats-config", default=str(ATS_CONFIG), help="the ATS company list")
     args = parser.parse_args(argv)
     schedule = not args.no_schedule
-    workflow = build_workflow(args.data_dir, args.id, args.name, args.webhook_path, args.webhook_id, schedule=schedule)
+    workflow = build_workflow(args.data_dir, args.id, args.name, args.webhook_path, args.webhook_id, schedule=schedule, ats_config=args.ats_config)
     text = json.dumps([workflow], ensure_ascii=False, indent=1)
     pathlib.Path(args.out).write_text(text)
     print(f"{args.out}: {len(workflow['nodes'])} nodes")
