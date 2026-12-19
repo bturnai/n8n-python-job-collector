@@ -88,9 +88,9 @@ interface. `config/ats_cegek.json` lists 21 of them, picked from the companies
 that appeared most often in my LinkedIn alerts: Greenhouse, Lever and
 SmartRecruiters have documented public endpoints; Workday's `wday/cxs` endpoint is
 not documented but is public (robots.txt allows it), and each company needs its
-own Hungary filter ID. Lists come one request every 2 seconds, details one every 3:
-during the first probe, Workday answered quick requests with 429 and a Cloudflare
-challenge. A job whose detail does not arrive is kept without a description; the
+own Hungary filter ID. Lists come one request every 2 seconds (Workday: 5), details
+one every 3: during the probes, Workday answered quick requests with 429 and a
+Cloudflare challenge. A job whose detail does not arrive is kept without a description; the
 challenge is never worked around.
 
 On 2026-12-14 the 21 companies had about 440 open Hungarian jobs. A title filter
@@ -100,6 +100,14 @@ internship only in software, IT or data: 32 jobs passed. Two things the probe
 showed: Workday answers a page past the end with the first page again (jobs are
 counted once, by id), and Bosch posts the same job under several ids (kept once per
 company and title in a run).
+
+Three things only a test run inside n8n showed. n8n may read files only from the
+data folder, so the company list is put into the workflow (a Set node) when it is
+generated, and a new company needs a push. GET and POST cannot share one HTTP node:
+a body sent with every request broke the three GET APIs (403, 400, 500), so Workday's
+POST requests go through their own node. And that node sends its JSON body from the
+parsed text: the text itself was encoded twice (Workday 500), and a raw body made n8n
+return the answer as a stream object instead of text.
 
 Every run writes `allapot/ats_<date>.json`: requests, errors, Hungarian jobs and new
 jobs per company. The evening diagnostics reports an error, three days of zero

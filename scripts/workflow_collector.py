@@ -13,7 +13,10 @@ ezért a gráf ezeket kifejezetten megépíti:
 
 Három forrás-ág fut párhuzamosan: a profession.hu, az értesítő levelek (levelek/), és
 2026-12-14 óta a cégek saját állásrendszerei (ATS: Greenhouse, Lever, SmartRecruiters,
-Workday; a cégek listája a config/ats_cegek.json). Az ATS-ág lépései:
+Workday; a cégek listája a config/ats_cegek.json). A cégek listája generáláskor egy Set
+node-ba kerül, nem futás közben olvassuk: az n8n csak az allasfigyelo/ adatmappából
+olvashat fájlt (N8N_RESTRICT_FILE_ACCESS_TO), a config pedig a repóban van. Új cég után
+ezért a workflow-t újra kell generálni és feltölteni (sync.py push --from). Az ATS-ág lépései:
 
     cégek -> lista-kérések -> letöltés -> szűrés (+ látott-lista) -> részlet letöltése -> leírás
                                                      └-> státuszfájl (allapot/ats_<nap>.json)
@@ -115,13 +118,44 @@ def http_node(name: str, x: int, y: int, accept_header: dict, interval: int | No
     }
 
 
-def ats_list_node(name: str, x: int, y: int) -> dict:
-    """Az ATS-listák HTTP node-ja: GET vagy POST, ahogy a bejövő elem kéri.
+def ats_companies_node(name: str, x: int, y: int, config_path: str) -> dict:
+    """Egy Set node, amely a cégek listáját (config/ats_cegek.json) egy elemként adja tovább.
 
-    A Greenhouse, a Lever és a SmartRecruiters GET-et vár, a Workday POST-ot JSON-törzzsel.
-    A módszert és a törzset az elem adja (ats_urls.py: method, body), így egy node elég.
-    Két kérés között 2 másodperc szünet: egy cég lapozó kérései egymás után jönnek, és
-    a Workday 2026-12-14-én a gyors próbakérésekre 429-cel válaszolt.
+    A fájl tartalma generáláskor kerül a node-ba. Futás közben nem olvasható: az n8n
+    csak az allasfigyelo/ adatmappából olvashat (a 2026-12-19-i próbafuttatás így állt le).
+
+    Parameters
+    ----------
+    name : str
+        A node neve.
+    x : int
+        A node vízszintes helye a szerkesztőben.
+    y : int
+        A node függőleges helye a szerkesztőben.
+    config_path : str
+        Az ats_cegek.json útvonala.
+
+    Returns
+    -------
+    dict
+        Az n8n node leírása.
+    """
+    config_text = pathlib.Path(config_path).read_text(encoding="utf-8")
+    # Parse and dump again: an invalid file fails here, at generation, not at 21:30.
+    config = json.loads(config_text)
+    return {
+        "name": name,
+        "type": "n8n-nodes-base.set",
+        "typeVersion": 3.4,
+        "position": [x, y],
+        "parameters": {"mode": "raw", "jsonOutput": json.dumps(config, ensure_ascii=False), "options": {}},
+    }
+
+
+def is_post_node(name: str, x: int, y: int) -> dict:
+    """If node: igaz ág a POST-kérések (Workday), hamis ág a GET-kérések.
+
+    Ugyanaz a paraméterformátum, mint a levélmentő „LinkedIn level?” node-jáé (typeVersion 2.3).
 
     Parameters
     ----------
@@ -137,13 +171,57 @@ def ats_list_node(name: str, x: int, y: int) -> dict:
     dict
         Az n8n node leírása.
     """
-    node = http_node(name, x, y, ACCEPT_JSON, interval=2000)
+    condition = {
+        "id": "c1",
+        "leftValue": "={{ $json.method }}",
+        "rightValue": "POST",
+        "operator": {"type": "string", "operation": "equals"},
+    }
+    options = {"caseSensitive": True, "leftValue": "", "typeValidation": "loose", "version": 3}
+    conditions = {"options": options, "conditions": [condition], "combinator": "and"}
+    return {
+        "name": name,
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2.3,
+        "position": [x, y],
+        "parameters": {"conditions": conditions, "options": {}},
+    }
+
+
+def ats_post_node(name: str, x: int, y: int) -> dict:
+    """Az ATS-listák POST-node-ja (Workday), JSON-törzzsel.
+
+    Amit a próbafuttatások mutattak (2026-12-19), és ezért van így:
+      * GET és POST egy node-ban nem megy: a "sendBody" kifejezésként nem érvényesült, állandó
+        törzzsel pedig a GET-kérések is vittek egy "" törzset (Greenhouse 403, Lever 400,
+        SmartRecruiters 500). Ezért külön node a GET és a POST.
+      * "json" törzs a kész JSON-szövegből: az n8n még egyszer kódolta (Workday 500).
+      * "raw" törzs: a kérés jó volt, de a választ az n8n szöveg helyett egy belső
+        stream-objektumként adta vissza.
+      * A működő forma: "json" törzs, a szöveg JSON.parse-szal objektummá alakítva.
+    Két kérés között 5 másodperc: a sok próbakérés után a Workday 429-cel válaszolt.
+
+    Parameters
+    ----------
+    name : str
+        A node neve.
+    x : int
+        A node vízszintes helye a szerkesztőben.
+    y : int
+        A node függőleges helye a szerkesztőben.
+
+    Returns
+    -------
+    dict
+        Az n8n node leírása.
+    """
+    node = http_node(name, x, y, ACCEPT_JSON, interval=5000)
     parameters = node["parameters"]
-    parameters["method"] = "={{ $json.method }}"
-    parameters["sendBody"] = "={{ $json.method === 'POST' }}"
+    parameters["method"] = "POST"
+    parameters["sendBody"] = True
     parameters["contentType"] = "json"
     parameters["specifyBody"] = "json"
-    parameters["jsonBody"] = "={{ $json.body }}"
+    parameters["jsonBody"] = "={{ JSON.parse($json.body) }}"
     return node
 
 
@@ -249,7 +327,7 @@ def build_workflow(data_dir: str, wf_id: str, name: str, webhook_path: str, webh
     schedule : bool, optional
         Ha True, egy napi 21:30-as időzítő is bekerül.
     ats_config : str, optional
-        Az ATS-cégek listája (config/ats_cegek.json) abszolút útvonallal.
+        Az ATS-cégek listája (config/ats_cegek.json); a tartalma a workflow-ba kerül.
 
     Returns
     -------
@@ -332,35 +410,27 @@ def build_workflow(data_dir: str, wf_id: str, name: str, webhook_path: str, webh
         python_node("Ertesito levelek feldolgozasa", "mail_parse", 896, 864),
         merge_node("Profession + levelek", 1792, 0, by_position=False),
         # The companies' own job systems (ATS), from config/ats_cegek.json.
-        {
-            "name": "ATS cegek beolvasasa",
-            "type": "n8n-nodes-base.readWriteFile",
-            "typeVersion": 1.1,
-            "position": [0, 1088],
-            "parameters": {"fileSelector": ats_config, "options": {}},
-        },
-        {
-            "name": "ATS cegek JSON",
-            "type": "n8n-nodes-base.extractFromFile",
-            "typeVersion": 1.1,
-            "position": [224, 1088],
-            "parameters": {"operation": "fromJson", "options": {}},
-        },
+        ats_companies_node("ATS cegek", 224, 1088, ats_config),
         python_node("ATS-listak keresei", "ats_urls", 448, 1088),
-        ats_list_node("ATS-listak letoltese", 672, 1088),
-        merge_node("ATS-listak + keresek", 896, 1088, by_position=True),
-        merge_node("ATS-listak + latott-lista", 1120, 1088, by_position=False),
-        python_node("ATS-allasok szurese", "ats_parse", 1344, 1088),
+        is_post_node("ATS POST keres?", 672, 1088),
+        # Workday (POST, with a JSON body) and the others (GET, no body) in separate nodes.
+        ats_post_node("ATS-lista letoltese (POST)", 896, 992),
+        merge_node("ATS POST + keres", 1120, 992, by_position=True),
+        http_node("ATS-lista letoltese (GET)", 896, 1184, ACCEPT_JSON, interval=2000),
+        merge_node("ATS GET + keres", 1120, 1184, by_position=True),
+        merge_node("ATS-listak + keresek", 1344, 1088, by_position=False),
+        merge_node("ATS-listak + latott-lista", 1568, 1088, by_position=False),
+        python_node("ATS-allasok szurese", "ats_parse", 1792, 1088),
         # Workday answered the quick test requests with 429: 3 seconds between details.
-        http_node("ATS-leiras letoltese", 1568, 1088, ACCEPT_JSON, interval=3000),
-        merge_node("ATS-allas + leiras", 1792, 1088, by_position=True),
-        python_node("ATS-leiras kinyerese", "ats_detail", 2016, 1088),
-        python_node("ATS-statusz", "ats_status", 1568, 1312),
-        to_text_node("ATS-statusz alakitas", 1792, 1312, "tartalom", "={{ $json.filename }}"),
-        write_node("ATS-statusz mentese", 2016, 1312, ats_status_path),
+        http_node("ATS-leiras letoltese", 2016, 1088, ACCEPT_JSON, interval=3000),
+        merge_node("ATS-allas + leiras", 2240, 1088, by_position=True),
+        python_node("ATS-leiras kinyerese", "ats_detail", 2464, 1088),
+        python_node("ATS-statusz", "ats_status", 2016, 1312),
+        to_text_node("ATS-statusz alakitas", 2240, 1312, "tartalom", "={{ $json.filename }}"),
+        write_node("ATS-statusz mentese", 2464, 1312, ats_status_path),
         merge_node("Minden forras", 2016, 0, by_position=False),
     ]
-    starts = ["Keresesi URL-ek", "Latott-lista beolvasasa", "Ertesito levelek beolvasasa", "ATS cegek beolvasasa"]
+    starts = ["Keresesi URL-ek", "Latott-lista beolvasasa", "Ertesito levelek beolvasasa", "ATS cegek"]
     triggers = ["Kezi inditas", "Webhook inditas"]
     if schedule:
         daily_rule = {"interval": [{"field": "days", "triggerAtHour": 21, "triggerAtMinute": 30}]}
@@ -377,7 +447,7 @@ def build_workflow(data_dir: str, wf_id: str, name: str, webhook_path: str, webh
     for index, node in enumerate(nodes):
         node["id"] = f"{wf_id[:8]}-{index:04d}"
 
-    # (source node, target node, target input)
+    # (source node, target node, target input), or with a 4th item: the source output.
     links = []
     for trigger in triggers:
         for start in starts:
@@ -410,11 +480,18 @@ def build_workflow(data_dir: str, wf_id: str, name: str, webhook_path: str, webh
         ("Hirdetes-szoveg kinyerese", "Profession + levelek", 0),
         ("Ertesito levelek feldolgozasa", "Profession + levelek", 1),
         # ATS branch.
-        ("ATS cegek beolvasasa", "ATS cegek JSON", 0),
-        ("ATS cegek JSON", "ATS-listak keresei", 0),
-        ("ATS-listak keresei", "ATS-listak letoltese", 0),
-        ("ATS-listak keresei", "ATS-listak + keresek", 0),
-        ("ATS-listak letoltese", "ATS-listak + keresek", 1),
+        ("ATS cegek", "ATS-listak keresei", 0),
+        ("ATS-listak keresei", "ATS POST keres?", 0),
+        # The If node's output 0 is "true" (POST), output 1 is "false" (GET):
+        # (source node, target node, target input, source output).
+        ("ATS POST keres?", "ATS-lista letoltese (POST)", 0, 0),
+        ("ATS POST keres?", "ATS POST + keres", 0, 0),
+        ("ATS-lista letoltese (POST)", "ATS POST + keres", 1),
+        ("ATS POST keres?", "ATS-lista letoltese (GET)", 0, 1),
+        ("ATS POST keres?", "ATS GET + keres", 0, 1),
+        ("ATS-lista letoltese (GET)", "ATS GET + keres", 1),
+        ("ATS GET + keres", "ATS-listak + keresek", 0),
+        ("ATS POST + keres", "ATS-listak + keresek", 1),
         ("Latott-lista JSON", "ATS-listak + latott-lista", 0),
         ("ATS-listak + keresek", "ATS-listak + latott-lista", 1),
         ("ATS-listak + latott-lista", "ATS-allasok szurese", 0),
@@ -431,10 +508,16 @@ def build_workflow(data_dir: str, wf_id: str, name: str, webhook_path: str, webh
         ("Minden forras", "Duplikatumok kiszurese", 0),
     ])
     connections = {}
-    for source, target, index in links:
+    for link in links:
+        source, target, index = link[0], link[1], link[2]
+        # Most nodes have one output (0); the If node also has output 1 (false).
+        output = 0
+        if len(link) == 4:
+            output = link[3]
         source_entry = connections.setdefault(source, {"main": [[]]})
-        outputs = source_entry["main"][0]
-        outputs.append({"node": target, "type": "main", "index": index})
+        while len(source_entry["main"]) <= output:
+            source_entry["main"].append([])
+        source_entry["main"][output].append({"node": target, "type": "main", "index": index})
 
     return {
         "id": wf_id,

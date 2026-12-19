@@ -1,7 +1,7 @@
 """„ATS-listak keresei” node: a cégek listájából elkészíti a lista-kéréseket.
 
-Bemenet: a config/ats_cegek.json, ahogy az „Extract from File” node beolvassa
-({"data": {"cegek": [...]}}). Kimenet: kérésenként egy elem, amelyet a következő
+Bemenet: a config/ats_cegek.json tartalma, ahogy az „ATS cegek” Set node átadja
+({"cegek": [...]}; a "data" alatti formát is elfogadja). Kimenet: kérésenként egy elem, amelyet a következő
 HTTP node letölt:
 
     {"ceg": "Bosch", "rendszer": "smartrecruiters", "kulcs": "BoschGroup",
@@ -147,15 +147,19 @@ def main(items: list[dict]) -> list[dict]:
     Returns
     -------
     list[dict]
-        Kérésenként egy elem; ha nincs cég, egyetlen „nincs kérés” jelző.
+        Kérésenként egy elem; ha egy módszerhez (GET, POST) nincs kérés, egy jelző helyette.
     """
     output = []
+    methods_used = set()
     for company in company_list(items):
         for fields in requests_for(company):
             output.append({"json": fields})
+            methods_used.add(fields["method"])
 
-    # An n8n node with no output stops its branch: send a marker instead. Its
-    # empty url makes the HTTP node fail softly, and ats_parse skips it.
-    if len(output) == 0:
-        return [{"json": {"__empty": True, "url": "", "method": "GET", "body": ""}}]
+    # The next If node sends POST (Workday) and GET down separate branches. A branch
+    # with no item stops in n8n, so each method gets at least a marker. Its empty url
+    # makes the HTTP node fail softly, and ats_parse skips it.
+    for method in ["GET", "POST"]:
+        if method not in methods_used:
+            output.append({"json": {"__empty": True, "url": "", "method": method, "body": ""}})
     return output

@@ -161,9 +161,11 @@ def test_workday_request_is_a_post_with_the_hungary_filter() -> None:
 
 
 def test_no_company_gives_a_marker() -> None:
-    """Hiányzó vagy üres konfignál egy jelző megy tovább, nem üres kimenet."""
+    """Hiányzó vagy üres konfignál mindkét ágra egy-egy jelző megy, nem üres kimenet."""
     output = ats_urls.main([{"json": {}}])
+    assert len(output) == 2
     assert output[0]["json"]["__empty"] is True
+    assert output[1]["json"]["__empty"] is True
 
 
 # --- Parsing the lists -----------------------------------------------------------
@@ -393,7 +395,7 @@ def targets(workflow: dict, source: str) -> list[tuple[str, int]]:
 
 def test_collector_joins_the_ats_branch_before_the_dedupe() -> None:
     """Az ATS-ág a látott-listát is megkapja, és a „Minden forras” merge-ben csatlakozik."""
-    workflow = workflow_collector.build_workflow("/data", "allasfigyelo0001", "x", "p", "w", ats_config="/repo/config/ats_cegek.json")
+    workflow = workflow_collector.build_workflow("/data", "allasfigyelo0001", "x", "p", "w")
     assert ("ATS-listak + latott-lista", 0) in targets(workflow, "Latott-lista JSON")
     assert targets(workflow, "Profession + levelek") == [("Minden forras", 0)]
     assert targets(workflow, "ATS-leiras kinyerese") == [("Minden forras", 1)]
@@ -401,17 +403,81 @@ def test_collector_joins_the_ats_branch_before_the_dedupe() -> None:
     assert ("ATS-statusz", 0) in targets(workflow, "ATS-allasok szurese")
 
 
-def test_ats_list_node_takes_method_and_body_from_the_item() -> None:
-    """A lista-node módszere és törzse az elemből jön, 2 másodperc szünettel."""
+def test_company_list_is_inside_the_workflow() -> None:
+    """A cégek listája a workflow-ban van (Set node), nem futás közben olvasott fájl.
+
+    Az n8n csak az allasfigyelo/ adatmappából olvashat; a 2026-12-19-i próba a repóbeli
+    fájlnál állt volna le.
+    """
     workflow = workflow_collector.build_workflow("/data", "allasfigyelo0001", "x", "p", "w")
     node = None
     for candidate in workflow["nodes"]:
-        if candidate["name"] == "ATS-listak letoltese":
+        if candidate["name"] == "ATS cegek":
             node = candidate
-    parameters = node["parameters"]
-    assert parameters["method"] == "={{ $json.method }}"
-    assert parameters["jsonBody"] == "={{ $json.body }}"
-    assert parameters["options"]["batching"]["batch"]["batchInterval"] == 2000
+    assert node["type"] == "n8n-nodes-base.set"
+    config = json.loads(node["parameters"]["jsonOutput"])
+    output = ats_urls.main([{"json": config}])
+    assert len(output) > 20
+    # No file node reads the config at run time.
+    for candidate in workflow["nodes"]:
+        file_selector = candidate["parameters"].get("fileSelector") or ""
+        assert "ats_cegek.json" not in file_selector
+
+
+def node_named(workflow: dict, name: str) -> dict:
+    """Egy node a workflow-ból, név szerint.
+
+    Parameters
+    ----------
+    workflow : dict
+        A workflow.
+    name : str
+        A node neve.
+
+    Returns
+    -------
+    dict
+        A node.
+    """
+    for node in workflow["nodes"]:
+        if node["name"] == name:
+            return node
+    raise AssertionError(name)
+
+
+def test_post_and_get_lists_go_to_separate_nodes() -> None:
+    """A Workday (POST) nyers JSON-törzzsel megy, a többi (GET) törzs nélkül (próbák, 2026-12-19)."""
+    workflow = workflow_collector.build_workflow("/data", "allasfigyelo0001", "x", "p", "w")
+    branches = workflow["connections"]["ATS POST keres?"]["main"]
+    true_targets = []
+    for link in branches[0]:
+        true_targets.append(link["node"])
+    false_targets = []
+    for link in branches[1]:
+        false_targets.append(link["node"])
+    assert true_targets == ["ATS-lista letoltese (POST)", "ATS POST + keres"]
+    assert false_targets == ["ATS-lista letoltese (GET)", "ATS GET + keres"]
+
+    post = node_named(workflow, "ATS-lista letoltese (POST)")["parameters"]
+    assert post["method"] == "POST"
+    assert post["sendBody"] is True
+    # JSON body from the parsed text: the text itself was encoded twice (Workday 500),
+    # and a raw body gave the answer back as a stream object instead of text.
+    assert post["contentType"] == "json"
+    assert post["jsonBody"] == "={{ JSON.parse($json.body) }}"
+    assert post["options"]["batching"]["batch"]["batchInterval"] == 5000
+    get = node_named(workflow, "ATS-lista letoltese (GET)")["parameters"]
+    assert "sendBody" not in get
+    assert get["options"]["batching"]["batch"]["batchInterval"] == 2000
+
+
+def test_each_method_gets_at_least_a_marker() -> None:
+    """Csak GET-es cégeknél a POST-ág is kap egy jelzőt, hogy ne álljon meg."""
+    output = ats_urls.main([{"json": {"cegek": [GREENHOUSE]}}])
+    methods = []
+    for item in output:
+        methods.append((item["json"]["method"], item["json"].get("__empty", False)))
+    assert methods == [("GET", False), ("POST", True)]
 
 
 def test_company_config_is_valid() -> None:
