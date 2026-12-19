@@ -212,6 +212,22 @@
         ]
       },
       "mas_nevek": []
+    },
+    {
+      "nev": "ZEISS",
+      "rendszer": "workday",
+      "kulcs": "zeissgroup",
+      "wd": "wd3",
+      "oldal": "External",
+      "szuro": {
+        "locationCountry": [
+          "9db257f5937e4421b2fac64eec6832f8"
+        ]
+      },
+      "mas_nevek": [
+        "ZEISS Group",
+        "Carl Zeiss Digital Service Center Kft."
+      ]
     }
   ]
 }
