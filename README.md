@@ -2,7 +2,7 @@
 
 A daily job-collection pipeline: n8n schedules the run, downloads job listings
 from profession.hu, reads the LinkedIn, NoFluffJobs and Indeed job-alert e-mails,
-queries the job systems of 21 companies (Greenhouse, Lever, SmartRecruiters, Workday), and
+queries the job systems of 14 companies (Greenhouse, Lever, SmartRecruiters, Workday), and
 writes a de-duplicated JSON list for a later review step. Every transformation step is a **Python** Code node, running in
 n8n's native Python task runner inside Docker.
 
@@ -84,7 +84,7 @@ the error item.
 ### Company job systems (ATS)
 
 Many companies publish their openings through a job system with a public JSON
-interface. `config/ats_cegek.json` lists 21 of them, picked from the companies
+interface. `config/ats_cegek.json` lists 14 of them, picked from the companies
 that appeared most often in my LinkedIn alerts: Greenhouse, Lever and
 SmartRecruiters have documented public endpoints; Workday's `wday/cxs` endpoint is
 not documented but is public (robots.txt allows it), and each company needs its
@@ -108,6 +108,16 @@ a body sent with every request broke the three GET APIs (403, 400, 500), so Work
 POST requests go through their own node. And that node sends its JSON body from the
 parsed text: the text itself was encoded twice (Workday 500), and a raw body made n8n
 return the answer as a stream object instead of text.
+
+The first live run (2026-12-19) showed a fourth: 8 of the 10 Workday companies
+(data centres wd1, wd5 and wd103) answered every request from n8n with 429 and
+`cf-mitigated: challenge`, already on the first request. The same request with the
+same headers got 200 from curl, Python and Node.js on the same machine, so
+Cloudflare flags n8n's HTTP client itself, not the rate or the headers. Switching
+to a client it lets through would be working around a bot check, so those 8
+companies moved to the `felfuggesztve` list in the config (with the reason), and
+the evening LinkedIn review checks their career pages again. Sanofi and ZEISS (wd3)
+still work.
 
 Every run writes `allapot/ats_<date>.json`: requests, errors, Hungarian jobs and new
 jobs per company. The evening diagnostics reports an error, three days of zero

@@ -90,48 +90,6 @@
       ]
     },
     {
-      "nev": "Cushman & Wakefield",
-      "rendszer": "workday",
-      "kulcs": "cw",
-      "wd": "wd1",
-      "oldal": "External",
-      "szuro": {
-        "Location_Country": [
-          "9db257f5937e4421b2fac64eec6832f8"
-        ]
-      },
-      "mas_nevek": [
-        "Cushman & Wakefield Kft.",
-        "Cushman & Wakefield Nemzetközi Ingatlan Tanácsadó Kft."
-      ]
-    },
-    {
-      "nev": "IFF",
-      "rendszer": "workday",
-      "kulcs": "iff",
-      "wd": "wd5",
-      "oldal": "IFF_Careers",
-      "szuro": {
-        "locationCountry": [
-          "9db257f5937e4421b2fac64eec6832f8"
-        ]
-      },
-      "mas_nevek": []
-    },
-    {
-      "nev": "Opella",
-      "rendszer": "workday",
-      "kulcs": "opella",
-      "wd": "wd103",
-      "oldal": "OpellaCareers",
-      "szuro": {
-        "locationCountry": [
-          "9db257f5937e4421b2fac64eec6832f8"
-        ]
-      },
-      "mas_nevek": []
-    },
-    {
       "nev": "Sanofi",
       "rendszer": "workday",
       "kulcs": "sanofi",
@@ -140,75 +98,6 @@
       "szuro": {
         "locationCountry": [
           "9db257f5937e4421b2fac64eec6832f8"
-        ]
-      },
-      "mas_nevek": []
-    },
-    {
-      "nev": "Accenture",
-      "rendszer": "workday",
-      "kulcs": "accenture",
-      "wd": "wd103",
-      "oldal": "AccentureCareers",
-      "szuro": {
-        "locationCountry": [
-          "9db257f5937e4421b2fac64eec6832f8"
-        ]
-      },
-      "mas_nevek": [
-        "Accenture Korlátolt Felelősségű Társaság",
-        "Accenture Hungary"
-      ]
-    },
-    {
-      "nev": "Silicon Labs",
-      "rendszer": "workday",
-      "kulcs": "silabs",
-      "wd": "wd1",
-      "oldal": "SiliconLabsCareers",
-      "szuro": {
-        "locationCountry": [
-          "9db257f5937e4421b2fac64eec6832f8"
-        ]
-      },
-      "mas_nevek": []
-    },
-    {
-      "nev": "Cloudera",
-      "rendszer": "workday",
-      "kulcs": "cloudera",
-      "wd": "wd5",
-      "oldal": "External_Career",
-      "szuro": {
-        "locationCountry": [
-          "9db257f5937e4421b2fac64eec6832f8"
-        ]
-      },
-      "mas_nevek": []
-    },
-    {
-      "nev": "Johnson Controls",
-      "rendszer": "workday",
-      "kulcs": "jci",
-      "wd": "wd5",
-      "oldal": "JCI",
-      "szuro": {
-        "locations": [
-          "15695db1dccc010014db001cf7e10000",
-          "8a6647241218010014db00168cde0000"
-        ]
-      },
-      "mas_nevek": []
-    },
-    {
-      "nev": "Mastercard",
-      "rendszer": "workday",
-      "kulcs": "mastercard",
-      "wd": "wd1",
-      "oldal": "CorporateCareers",
-      "szuro": {
-        "locations": [
-          "cfd6b5da68174fa6b99959ff45d2404e"
         ]
       },
       "mas_nevek": []
@@ -228,6 +117,127 @@
         "ZEISS Group",
         "Carl Zeiss Digital Service Center Kft."
       ]
+    }
+  ],
+  "felfuggesztve": [
+    {
+      "nev": "Cushman & Wakefield",
+      "rendszer": "workday",
+      "kulcs": "cw",
+      "wd": "wd1",
+      "oldal": "External",
+      "szuro": {
+        "Location_Country": [
+          "9db257f5937e4421b2fac64eec6832f8"
+        ]
+      },
+      "mas_nevek": [
+        "Cushman & Wakefield Kft.",
+        "Cushman & Wakefield Nemzetközi Ingatlan Tanácsadó Kft."
+      ],
+      "ok": "2026-12-20: a Cloudflare bot-ellenőrzése (429, cf-mitigated: challenge) blokkolja az n8n kéréseit; nem kerüljük meg"
+    },
+    {
+      "nev": "IFF",
+      "rendszer": "workday",
+      "kulcs": "iff",
+      "wd": "wd5",
+      "oldal": "IFF_Careers",
+      "szuro": {
+        "locationCountry": [
+          "9db257f5937e4421b2fac64eec6832f8"
+        ]
+      },
+      "mas_nevek": [],
+      "ok": "2026-12-20: a Cloudflare bot-ellenőrzése (429, cf-mitigated: challenge) blokkolja az n8n kéréseit; nem kerüljük meg"
+    },
+    {
+      "nev": "Opella",
+      "rendszer": "workday",
+      "kulcs": "opella",
+      "wd": "wd103",
+      "oldal": "OpellaCareers",
+      "szuro": {
+        "locationCountry": [
+          "9db257f5937e4421b2fac64eec6832f8"
+        ]
+      },
+      "mas_nevek": [],
+      "ok": "2026-12-20: a Cloudflare bot-ellenőrzése (429, cf-mitigated: challenge) blokkolja az n8n kéréseit; nem kerüljük meg"
+    },
+    {
+      "nev": "Accenture",
+      "rendszer": "workday",
+      "kulcs": "accenture",
+      "wd": "wd103",
+      "oldal": "AccentureCareers",
+      "szuro": {
+        "locationCountry": [
+          "9db257f5937e4421b2fac64eec6832f8"
+        ]
+      },
+      "mas_nevek": [
+        "Accenture Korlátolt Felelősségű Társaság",
+        "Accenture Hungary"
+      ],
+      "ok": "2026-12-20: a Cloudflare bot-ellenőrzése (429, cf-mitigated: challenge) blokkolja az n8n kéréseit; nem kerüljük meg"
+    },
+    {
+      "nev": "Silicon Labs",
+      "rendszer": "workday",
+      "kulcs": "silabs",
+      "wd": "wd1",
+      "oldal": "SiliconLabsCareers",
+      "szuro": {
+        "locationCountry": [
+          "9db257f5937e4421b2fac64eec6832f8"
+        ]
+      },
+      "mas_nevek": [],
+      "ok": "2026-12-20: a Cloudflare bot-ellenőrzése (429, cf-mitigated: challenge) blokkolja az n8n kéréseit; nem kerüljük meg"
+    },
+    {
+      "nev": "Cloudera",
+      "rendszer": "workday",
+      "kulcs": "cloudera",
+      "wd": "wd5",
+      "oldal": "External_Career",
+      "szuro": {
+        "locationCountry": [
+          "9db257f5937e4421b2fac64eec6832f8"
+        ]
+      },
+      "mas_nevek": [],
+      "ok": "2026-12-20: a Cloudflare bot-ellenőrzése (429, cf-mitigated: challenge) blokkolja az n8n kéréseit; nem kerüljük meg"
+    },
+    {
+      "nev": "Johnson Controls",
+      "rendszer": "workday",
+      "kulcs": "jci",
+      "wd": "wd5",
+      "oldal": "JCI",
+      "szuro": {
+        "locations": [
+          "15695db1dccc010014db001cf7e10000",
+          "8a6647241218010014db00168cde0000"
+        ]
+      },
+      "mas_nevek": [],
+      "ok": "2026-12-20: a Cloudflare bot-ellenőrzése (429, cf-mitigated: challenge) blokkolja az n8n kéréseit; nem kerüljük meg"
+    },
+    {
+      "nev": "Mastercard",
+      "rendszer": "workday",
+      "kulcs": "mastercard",
+      "wd": "wd1",
+      "oldal": "CorporateCareers",
+      "szuro": {
+        "locations": [
+          "cfd6b5da68174fa6b99959ff45d2404e"
+        ]
+      },
+      "mas_nevek": [],
+      "ok": "2026-12-20: a Cloudflare bot-ellenőrzése (429, cf-mitigated: challenge) blokkolja az n8n kéréseit; nem kerüljük meg"
     }
   ]
 }
